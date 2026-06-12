@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
+  Bell,
+  BellOff,
   BookOpen,
   LogOut,
   Megaphone,
@@ -14,6 +16,7 @@ import { authApi } from "@/api/auth";
 import { queryKeys } from "@/lib/queryKeys";
 import { useSignOut } from "@/hooks/useSignOut";
 import { useSidebar } from "../context/SidebarContext";
+import { useNotificationPreferences } from "../context/NotificationPreferencesContext";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { cn, SIDEBAR_RAIL_HIDDEN_LABEL } from "../lib/utils";
@@ -120,6 +123,7 @@ export function SidebarAccountMenu({
   const [internalOpen, setInternalOpen] = useState(false);
   const { isMobile, setSidebarOpen, collapsed, peeking } = useSidebar();
   const rail = collapsed && !peeking;
+  const { doneNotificationsEnabled, permission, toggleDoneNotifications } = useNotificationPreferences();
   const open = controlledOpen ?? internalOpen;
   const setOpen = onOpenChange ?? setInternalOpen;
   const { data: session } = useQuery({
@@ -253,6 +257,26 @@ export function SidebarAccountMenu({
                 onClick={() => setOpen(false)}
               />
               <ThemeToggle variant="menu-action" onAfterToggle={() => setOpen(false)} />
+              <MenuAction
+                label={
+                  doneNotificationsEnabled
+                    ? "Turn off task done notifications"
+                    : "Turn on task done notifications"
+                }
+                description={
+                  permission === "unsupported"
+                    ? "This browser does not support notifications."
+                    : permission === "denied"
+                      ? "Notifications are blocked in your browser settings."
+                      : doneNotificationsEnabled
+                        ? "Notifying when one of your tasks is completed."
+                        : "Get a browser notification when one of your tasks is completed."
+                }
+                icon={doneNotificationsEnabled ? Bell : BellOff}
+                onClick={() => {
+                  void toggleDoneNotifications();
+                }}
+              />
               {deploymentMode === "authenticated" ? (
                 <button
                   type="button"
