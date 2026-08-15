@@ -22,6 +22,13 @@ export interface GeminiInvocationArgOptions {
   model: string;
   /** Adapter default model; `--model` is omitted when model equals this. */
   defaultModel: string;
+  /**
+   * True when `model` is a stock Gemini CLI model id (from the adapter's `models`
+   * list). agy rejects these ids, so in the agy dialect we drop `--model` and let
+   * agy pick its own default. Defaults to false, which preserves passing an
+   * explicitly-configured agy-native model id through to `--model`.
+   */
+  modelIsStockGeminiCliId?: boolean;
   /** Whether sandboxing is requested. */
   sandbox: boolean;
   /** Extra args appended verbatim before the prompt. */
@@ -46,12 +53,26 @@ export interface GeminiInvocationArgOptions {
  *     id to round-trip, so we resume the most recent conversation)
  */
 export function buildGeminiInvocationArgs(opts: GeminiInvocationArgOptions): string[] {
-  const { isAgy, resumeSessionId, model, defaultModel, sandbox, extraArgs, prompt, timeoutSec } = opts;
+  const {
+    isAgy,
+    resumeSessionId,
+    model,
+    defaultModel,
+    modelIsStockGeminiCliId = false,
+    sandbox,
+    extraArgs,
+    prompt,
+    timeoutSec,
+  } = opts;
 
   if (isAgy) {
     const args: string[] = [];
     if (resumeSessionId) args.push("--continue");
-    if (model && model !== defaultModel) args.push("--model", model);
+    // agy rejects stock Gemini CLI model ids ("invalid model selection"). The
+    // `cheap` recovery profile injects `gemini-2.5-flash-lite`, so without this
+    // guard every recovery/successful-run-handoff run on an agy agent fails. Drop
+    // stock ids and let agy use its default; only pass agy-native model ids.
+    if (model && model !== defaultModel && !modelIsStockGeminiCliId) args.push("--model", model);
     args.push("--dangerously-skip-permissions");
     if (sandbox) args.push("--sandbox");
     if (!extraArgs.includes("--print-timeout")) {

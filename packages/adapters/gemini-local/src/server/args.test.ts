@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { isStockGeminiCliModelId } from "../index.js";
 import { buildGeminiInvocationArgs, isAgyCommand } from "./args.js";
 
 const DEFAULT_MODEL = "gemini-2.5-pro";
@@ -23,6 +24,19 @@ describe("isAgyCommand", () => {
     expect(isAgyCommand("gemini")).toBe(false);
     expect(isAgyCommand("/usr/local/bin/gemini")).toBe(false);
     expect(isAgyCommand("agymnasium")).toBe(false);
+  });
+});
+
+describe("isStockGeminiCliModelId", () => {
+  it("flags the cheap-profile model and other stock gemini ids, not agy-native ids", () => {
+    // Locks the models-list → drop wiring: this is the value execute.ts feeds
+    // into modelIsStockGeminiCliId, so agy must see it as true for the injected
+    // cheap model. Guards against the `models` list drifting out of sync.
+    expect(isStockGeminiCliModelId("gemini-2.5-flash-lite")).toBe(true);
+    expect(isStockGeminiCliModelId("  gemini-2.5-pro  ")).toBe(true);
+    expect(isStockGeminiCliModelId("auto")).toBe(true);
+    expect(isStockGeminiCliModelId("agy-fast")).toBe(false);
+    expect(isStockGeminiCliModelId("")).toBe(false);
   });
 });
 
@@ -102,6 +116,35 @@ describe("buildGeminiInvocationArgs (agy dialect)", () => {
       model: "gemini-3-pro",
     });
     expect(args[args.indexOf("--model") + 1]).toBe("gemini-3-pro");
+  });
+
+  it("drops a stock gemini CLI model id (agy rejects it) — VANA-3217", () => {
+    // The `cheap` recovery profile injects `gemini-2.5-flash-lite`, a stock
+    // Gemini CLI id. On an agy agent this produced "invalid model selection" and
+    // failed 100% of recovery/successful-run-handoff runs. The stock id must be
+    // dropped so agy falls back to its own default model.
+    const args = buildGeminiInvocationArgs({
+      ...base,
+      isAgy: true,
+      resumeSessionId: null,
+      model: "gemini-2.5-flash-lite",
+      defaultModel: "auto",
+      modelIsStockGeminiCliId: true,
+    });
+    expect(args).not.toContain("--model");
+    expect(args).not.toContain("gemini-2.5-flash-lite");
+  });
+
+  it("still passes an agy-native model id (not a stock gemini id)", () => {
+    const args = buildGeminiInvocationArgs({
+      ...base,
+      isAgy: true,
+      resumeSessionId: null,
+      model: "agy-fast",
+      defaultModel: "auto",
+      modelIsStockGeminiCliId: false,
+    });
+    expect(args[args.indexOf("--model") + 1]).toBe("agy-fast");
   });
 
   it("appends extraArgs before the prompt", () => {

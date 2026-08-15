@@ -21,6 +21,20 @@ export const models = [
   { id: "gemini-2.0-flash-lite", label: "Gemini 2.0 Flash Lite" },
 ];
 
+/**
+ * Model ids the stock Gemini CLI understands. The Antigravity CLI (`agy`) shares
+ * this adapter but rejects every one of these ids ("invalid model selection"),
+ * using its own default model instead. The `cheap` model profile below injects
+ * `gemini-2.5-flash-lite`, which is fine for `gemini` but fatal for `agy`, so the
+ * run path must drop a stock id when the resolved command is agy (see
+ * buildGeminiInvocationArgs). Keep this in sync with `models`.
+ */
+export const STOCK_GEMINI_CLI_MODEL_IDS: readonly string[] = models.map((m) => m.id);
+
+export function isStockGeminiCliModelId(model: string): boolean {
+  return STOCK_GEMINI_CLI_MODEL_IDS.includes(model.trim());
+}
+
 export const modelProfiles: AdapterModelProfileDefinition[] = [
   {
     key: "cheap",
