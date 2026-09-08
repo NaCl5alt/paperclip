@@ -2361,7 +2361,7 @@ async function listSuccessfulRunHandoffMapForIssues(
   return states;
 }
 
-function externalWaitFromDescription(description: string | null): { owner: string; action: string } | null {
+export function externalWaitFromDescription(description: string | null): { owner: string; action: string } | null {
   if (!description) return null;
   const owner = description.match(/^\s*external owner\s*:\s*(.+)$/im)?.[1]?.trim();
   const action = description.match(/^\s*external action\s*:\s*(.+)$/im)?.[1]?.trim();
