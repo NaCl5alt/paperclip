@@ -10,6 +10,8 @@ function continuationRun(errorCode: string | null) {
     errorCode,
     contextSnapshot: null,
     livenessState: null,
+    startedAt: null,
+    createdAt: new Date(),
   };
 }
 
