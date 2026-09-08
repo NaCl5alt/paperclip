@@ -114,6 +114,7 @@ import {
   SHARED_WORKSPACE_ISOLATION_FAILURE_CODE,
 } from "./shared-workspace-writer.js";
 import { issueService } from "./issues.js";
+import { buildBlockersResolvedWakeFields } from "./blockers-resolved-wake.js";
 import {
   buildIssueMonitorClearedPatch,
   buildIssueMonitorTriggeredPatch,
@@ -9595,20 +9596,16 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
                   source: "automation",
                   triggerDetail: "system",
                   reason: "issue_blockers_resolved",
-                  payload: {
-                    issueId: dependent.id,
+                  // Shared with the issue PATCH route: for a blocker completed mid-run this hook
+                  // is the only wake the dependent's owner gets, so it has to carry the same
+                  // facts — including any cancelled blocker.
+                  ...buildBlockersResolvedWakeFields({
+                    dependent,
                     resolvedBlockerIssueId: issueId,
-                    blockerIssueIds: dependent.blockerIssueIds,
-                    deferredFor: "workspace_finalize",
-                  },
-                  contextSnapshot: {
-                    issueId: dependent.id,
-                    taskId: dependent.id,
-                    wakeReason: "issue_blockers_resolved",
+                    resolvedBlockerStatus: blockerIssueStatus,
                     source: "workspace.finalize",
-                    resolvedBlockerIssueId: issueId,
-                    blockerIssueIds: dependent.blockerIssueIds,
-                  },
+                    deferredFor: "workspace_finalize",
+                  }),
                 }).catch((wakeErr) => {
                   logger.warn(
                     { err: wakeErr, issueId, dependentIssueId: dependent.id, agentId: dependent.assigneeAgentId },
