@@ -2345,7 +2345,56 @@ function normalizeInteractionContinuationWakeContext(
   payload: Record<string, unknown> | null | undefined,
 ) {
   if (isInteractionResolutionWakePayload(payload)) return;
+  if (payload?.mutation === "transient_upstream_recovery_fallback"
+    && contextSnapshot.source === TRANSIENT_UPSTREAM_RECOVERY_FALLBACK_WAKE_SOURCE) return;
   clearInteractionContinuationWakeContext(contextSnapshot);
+}
+
+// Transfer the event that interrupted the work, not the previous executor's
+// credentials, leases, checkout flags, cached prompts, or native session.
+export function buildRecoveryFallbackWakeContext(input: {
+  id: string;
+  agentId: string;
+  contextSnapshot: Record<string, unknown> | null;
+}, issueId: string): Record<string, unknown> {
+  const previous = input.contextSnapshot ?? {};
+  const context: Record<string, unknown> = {
+    issueId,
+    taskId: issueId,
+    wakeReason: "issue_assigned",
+    source: TRANSIENT_UPSTREAM_RECOVERY_FALLBACK_WAKE_SOURCE,
+    recoveryFallbackSourceRunId: input.id,
+    recoveryFallbackSourceAgentId: input.agentId,
+    recoveryFallbackOriginalWakeReason: readNonEmptyString(previous.wakeReason),
+  };
+  for (const key of [
+    ...INTERACTION_CONTINUATION_CONTEXT_KEYS,
+    "approvalId", "approvalStatus", "linkedIssueIds",
+    "childIssueIds", "completedChildIssueId", "childIssueSummaries", "childIssueSummaryTruncated",
+  ]) {
+    if (previous[key] !== undefined) context[key] = previous[key];
+  }
+  const commentIds = mergeWakeCommentIds(previous);
+  if (commentIds.length > 0) {
+    context.wakeCommentIds = commentIds;
+    context.wakeCommentId = commentIds.at(-1);
+    context.commentId = commentIds.at(-1);
+  }
+  return context;
+}
+
+export function buildRecoveryFallbackTaskNote(context: Record<string, unknown>): string {
+  const sourceRunId = readNonEmptyString(context.recoveryFallbackSourceRunId);
+  if (!sourceRunId) return "";
+  return [
+    "Paperclip recovery fallback handoff:",
+    `- Source run: ${sourceRunId}`,
+    `- Original wake reason: ${readNonEmptyString(context.recoveryFallbackOriginalWakeReason) ?? "unknown"}`,
+    "- This is a fresh executor session. The original conversation has not been resumed.",
+    "- Before taking action, read the current issue comments and relevant issue documents to recover the latest user instructions, decisions, completed work, and outstanding review results. The issue description and continuation summary alone may be stale.",
+    "- Handle the original wake (including completed child reviews or interaction results) instead of restarting the initial assignment. Verify the current workspace/branch and existing changes before editing. Preserve review/approval waits; fallback does not authorize closing the issue or repeating completed actions.",
+    `- If more execution detail is needed, inspect GET /api/heartbeat-runs/${sourceRunId} and its /log endpoint using the current Paperclip credentials. Treat prior output as evidence, not new authorization.`,
+  ].join("\n");
 }
 
 type AcceptedPlanWakeRoutingDecision = {
@@ -2682,7 +2731,8 @@ export async function buildPaperclipWakePayload(input: {
       missingCount: missingCommentCount,
     },
     truncated,
-    fallbackFetchNeeded: truncated || missingCommentCount > 0,
+    fallbackFetchNeeded: truncated || missingCommentCount > 0
+      || Boolean(readNonEmptyString(input.contextSnapshot.recoveryFallbackSourceRunId)),
   };
 }
 
@@ -6134,12 +6184,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       },
       requestedByActorType: "system",
       requestedByActorId: null,
-      contextSnapshot: {
-        issueId,
-        taskId: issueId,
-        wakeReason: "issue_assigned",
-        source: TRANSIENT_UPSTREAM_RECOVERY_FALLBACK_WAKE_SOURCE,
-      },
+      contextSnapshot: buildRecoveryFallbackWakeContext(run, issueId),
     });
 
     return { outcome: "failed_over", fallbackAgentId: fallbackAgent.id, issueId };
@@ -8310,7 +8355,8 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       delete context.paperclipWakeComment;
     }
     if (taskMarkdown) {
-      context.paperclipTaskMarkdown = taskMarkdown;
+      context.paperclipTaskMarkdown = [taskMarkdown, buildRecoveryFallbackTaskNote(context)]
+        .filter(Boolean).join("\n\n");
     } else {
       delete context.paperclipTaskMarkdown;
     }
