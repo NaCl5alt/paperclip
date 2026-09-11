@@ -82,6 +82,10 @@ describeEmbeddedPostgres("heartbeat account failure gate enforcement", () => {
       issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
       status: "active",
       requireBoardApprovalForNewAgents: false,
+      // The dispatch seed refuses to queue a run it cannot attribute to a user
+      // (heartbeat.ts resolveResponsibleUserIdForRunSeed). This fixture creates no
+      // company memberships, so the company default is the only resolution path.
+      defaultResponsibleUserId: "responsible-user",
       createdAt: new Date(),
       updatedAt: new Date(),
     });
