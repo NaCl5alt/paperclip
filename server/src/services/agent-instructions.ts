@@ -351,10 +351,18 @@ function readPersistedConfig(config: Record<string, unknown>): AgentInstructions
       instructionsFilePath = null;
     }
   }
+  let entryFile: string | null = null;
+  if (entryRaw) {
+    try {
+      entryFile = normalizeRelativeFilePath(entryRaw);
+    } catch {
+      entryFile = null;
+    }
+  }
   return {
     mode: isBundleMode(modeRaw) ? modeRaw : null,
     rootPath: rootRaw ? resolveHomeAwarePath(rootRaw) : null,
-    entryFile: entryRaw,
+    entryFile,
     instructionsFilePath,
   };
 }
@@ -363,9 +371,15 @@ function readPersistedConfig(config: Record<string, unknown>): AgentInstructions
  * True when adapter_config already points the runtime at the entry file this bundle describes.
  * Recovered-from-disk state (VANA-4500) is display-only until it is written back, so the UI must
  * be able to tell "configured" from "guessed" instead of rendering both as a clean managed bundle.
+ *
+ * An agent with no bundle at all (nothing in config, nothing on the managed path) is persisted by
+ * this definition: the empty config and the empty effective state agree, so there is nothing to
+ * write back. Reporting those as unpersisted would make the UI claim a recovery that never happened
+ * — and claim "no instructions loaded" on legacy promptTemplate agents that do load one.
  */
 function isConfigPersisted(persisted: AgentInstructionsPersistedConfig, state: BundleState): boolean {
-  if (!persisted.instructionsFilePath || !state.resolvedEntryPath) return false;
+  if (!state.resolvedEntryPath) return true;
+  if (!persisted.instructionsFilePath) return false;
   return path.resolve(persisted.instructionsFilePath) === path.resolve(state.resolvedEntryPath);
 }
 

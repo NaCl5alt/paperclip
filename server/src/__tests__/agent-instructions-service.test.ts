@@ -202,6 +202,58 @@ describe("agent instructions service", () => {
     });
   });
 
+  it("does not claim an agent with no bundle at all is unpersisted", async () => {
+    const paperclipHome = await makeTempDir("paperclip-agent-instructions-unconfigured-");
+    cleanupDirs.add(paperclipHome);
+    process.env.PAPERCLIP_HOME = paperclipHome;
+    process.env.PAPERCLIP_INSTANCE_ID = "test-instance";
+
+    const svc = agentInstructionsService();
+    // Nothing in adapter_config and nothing on the managed path: there is no recovery to persist,
+    // so the UI must not claim a recovered-from-disk bundle or a broken runtime (VANA-4500 / B1).
+    const bundle = await svc.getBundle(makeAgent({}));
+
+    expect(bundle.mode).toBeNull();
+    expect(bundle.rootPath).toBeNull();
+    expect(bundle.configPersisted).toBe(true);
+  });
+
+  it("does not claim a legacy promptTemplate-only agent is unpersisted", async () => {
+    const paperclipHome = await makeTempDir("paperclip-agent-instructions-prompt-only-");
+    cleanupDirs.add(paperclipHome);
+    process.env.PAPERCLIP_HOME = paperclipHome;
+    process.env.PAPERCLIP_INSTANCE_ID = "test-instance";
+
+    const svc = agentInstructionsService();
+    const bundle = await svc.getBundle(makeAgent({ promptTemplate: "# Legacy prompt\n" }));
+
+    expect(bundle.legacyPromptTemplateActive).toBe(true);
+    expect(bundle.configPersisted).toBe(true);
+  });
+
+  it("reports a bundle configured without instructionsFilePath as unpersisted", async () => {
+    const paperclipHome = await makeTempDir("paperclip-agent-instructions-nofilekey-");
+    const externalRoot = await makeTempDir("paperclip-agent-instructions-nofilekey-root-");
+    cleanupDirs.add(paperclipHome);
+    cleanupDirs.add(externalRoot);
+    process.env.PAPERCLIP_HOME = paperclipHome;
+    process.env.PAPERCLIP_INSTANCE_ID = "test-instance";
+
+    await fs.writeFile(path.join(externalRoot, "AGENTS.md"), "# No file key\n", "utf8");
+
+    const svc = agentInstructionsService();
+    // The runtime reads instructionsFilePath, so a root/entry-only config still loads nothing.
+    const bundle = await svc.getBundle(makeAgent({
+      instructionsBundleMode: "external",
+      instructionsRootPath: externalRoot,
+      instructionsEntryFile: "AGENTS.md",
+    }));
+
+    expect(bundle.mode).toBe("external");
+    expect(bundle.configPersisted).toBe(false);
+    expect(bundle.persistedConfig.instructionsFilePath).toBeNull();
+  });
+
   it("reports a configured managed bundle as persisted", async () => {
     const paperclipHome = await makeTempDir("paperclip-agent-instructions-persisted-");
     cleanupDirs.add(paperclipHome);
@@ -236,6 +288,8 @@ describe("agent instructions service", () => {
       entryFile: "AGENTS.md",
       instructionsFilePath: path.join(managedRoot, "AGENTS.md"),
     });
+    // persistedConfig.entryFile must be comparable with bundle.entryFile, which is normalized.
+    expect(bundle.persistedConfig.entryFile).toBe(bundle.entryFile);
   });
 
   it("reports a legacy instructionsFilePath-only agent as persisted", async () => {
