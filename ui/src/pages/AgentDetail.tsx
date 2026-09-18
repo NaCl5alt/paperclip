@@ -1460,14 +1460,16 @@ export function AgentDetail() {
       {!isMobile && showConfigActionBar && (
         <div className="fixed bottom-6 right-6 z-30">
           <div className="flex items-center gap-2 bg-background/90 backdrop-blur-sm border border-border rounded-lg px-3 py-1.5 shadow-lg">
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => cancelConfigActionRef.current?.()}
-              disabled={configSaving}
-            >
-              Cancel
-            </Button>
+            {configDirty && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => cancelConfigActionRef.current?.()}
+                disabled={configSaving}
+              >
+                Cancel
+              </Button>
+            )}
             <Button
               size="sm"
               onClick={() => saveConfigActionRef.current?.()}
@@ -1486,14 +1488,16 @@ export function AgentDetail() {
             className="flex items-center justify-end gap-2 px-3 py-2"
             style={{ paddingBottom: "max(env(safe-area-inset-bottom), 0.5rem)" }}
           >
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => cancelConfigActionRef.current?.()}
-              disabled={configSaving}
-            >
-              Cancel
-            </Button>
+            {configDirty && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => cancelConfigActionRef.current?.()}
+                disabled={configSaving}
+              >
+                Cancel
+              </Button>
+            )}
             <Button
               size="sm"
               onClick={() => saveConfigActionRef.current?.()}
@@ -2693,8 +2697,10 @@ export function PromptsTab({
           className="space-y-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-100"
         >
           <p>
-            The agent config does not point at this bundle yet, so runs of this agent start with no instructions
-            loaded. Press Save to store the mode and paths shown below.
+            {bundle.legacyPromptTemplateActive
+              ? "The agent config does not point at this bundle yet, so runs of this agent still use the legacy prompt template instead of the files below."
+              : "The agent config does not point at this bundle yet, so runs of this agent start with no instructions loaded."}
+            {" "}Press Save to store the mode and paths shown below.
           </p>
           <p className="font-mono opacity-80">
             instructionsFilePath: {bundle.persistedConfig.instructionsFilePath ?? "(unset)"}

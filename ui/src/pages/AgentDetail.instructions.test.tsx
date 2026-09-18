@@ -501,6 +501,27 @@ describe("PromptsTab instruction editor", () => {
     expect(cancelAction).not.toBeNull();
   });
 
+  it("does not claim zero instructions when a legacy prompt template is still active", async () => {
+    const summary = makeSummary("AGENTS.md", "AGENTS.md");
+    await renderPromptsTab(
+      makeBundle("AGENTS.md", [summary], {
+        configPersisted: false,
+        legacyPromptTemplateActive: true,
+        persistedConfig: { mode: null, rootPath: null, entryFile: null, instructionsFilePath: null },
+      }),
+      { "AGENTS.md": makeDetail(summary, "# Recovered") },
+    );
+
+    const banner = await waitFor(() => {
+      const candidate = container.querySelector('[data-testid="instructions-unpersisted-banner"]');
+      expect(candidate).not.toBeNull();
+      return candidate!;
+    });
+    // execute.ts still renders promptTemplate for these agents, so "no instructions loaded" is false.
+    expect(banner.textContent).toContain("legacy prompt template");
+    expect(banner.textContent).not.toContain("start with no instructions loaded");
+  });
+
   it("shows the persisted adapter config values in the unsaved banner", async () => {
     const summary = makeSummary("AGENTS.md", "AGENTS.md");
     await renderPromptsTab(
