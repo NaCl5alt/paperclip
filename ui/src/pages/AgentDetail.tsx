@@ -299,6 +299,25 @@ export function confirmAgentConfigNavigation(
   return !dirty || confirm(DISCARD_AGENT_CONFIG_CHANGES_MESSAGE);
 }
 
+/**
+ * The Save/Cancel bar is the only way to persist an instructions bundle the server recovered from
+ * disk, so it must appear for `configPersistPending` even though nothing was edited (VANA-4500).
+ * That signal is deliberately separate from `configDirty`, which arms the discard-confirm guards.
+ */
+export function shouldShowAgentConfigActionBar(input: {
+  activeView: string;
+  configDirty: boolean;
+  configPersistPending: boolean;
+  configSaving: boolean;
+}): boolean {
+  if (
+    input.activeView !== "configuration"
+    && input.activeView !== "instructions"
+    && input.activeView !== "secrets"
+  ) return false;
+  return input.configDirty || input.configPersistPending || input.configSaving;
+}
+
 export function agentConfigHistoryRestoreDelta(currentIndex: unknown, nextIndex: unknown): number | null {
   if (typeof currentIndex !== "number" || typeof nextIndex !== "number") return null;
   const delta = currentIndex - nextIndex;
@@ -771,6 +790,9 @@ export function AgentDetail() {
   const needsRunData = activeView === "runs" || Boolean(urlRunId);
   const shouldLoadHeartbeats = needsDashboardData || needsRunData;
   const [configDirty, setConfigDirty] = useState(false);
+  // Kept apart from configDirty on purpose: a bundle that is merely unpersisted must show the
+  // Save bar without arming the discard-confirm guards, which only make sense for real edits.
+  const [configPersistPending, setConfigPersistPending] = useState(false);
   const [configSaving, setConfigSaving] = useState(false);
   const saveConfigActionRef = useRef<(() => void) | null>(null);
   const cancelConfigActionRef = useRef<(() => void) | null>(null);
@@ -1193,9 +1215,12 @@ export function AgentDetail() {
   const isPendingApproval = agent.status === "pending_approval";
   const hasInvalidOrgChain = agent.orgChainHealth?.status === "invalid_org_chain";
   const pausedEscalationWarning = !hasInvalidOrgChain ? agent.orgChainHealth?.escalationWarning ?? null : null;
-  const showConfigActionBar = (
-    activeView === "configuration" || activeView === "instructions" || activeView === "secrets"
-  ) && (configDirty || configSaving);
+  const showConfigActionBar = shouldShowAgentConfigActionBar({
+    activeView,
+    configDirty,
+    configPersistPending,
+    configSaving,
+  });
   const showLeftAgentNotice = agentMembershipState === "left" && !dismissedLeftAgentIds.has(agent.id);
   const agentMembershipPending =
     membershipMutation.isPending &&
@@ -1500,6 +1525,7 @@ export function AgentDetail() {
           onSaveActionChange={setSaveConfigAction}
           onCancelActionChange={setCancelConfigAction}
           onSavingChange={setConfigSaving}
+          onPersistPendingChange={setConfigPersistPending}
         />
       )}
 
@@ -2298,6 +2324,7 @@ export function PromptsTab({
   onSaveActionChange,
   onCancelActionChange,
   onSavingChange,
+  onPersistPendingChange,
 }: {
   agent: Agent;
   companyId?: string;
@@ -2305,6 +2332,7 @@ export function PromptsTab({
   onSaveActionChange: (save: (() => void) | null) => void;
   onCancelActionChange: (cancel: (() => void) | null) => void;
   onSavingChange: (saving: boolean) => void;
+  onPersistPendingChange: (pending: boolean) => void;
 }) {
   const queryClient = useQueryClient();
   const { selectedCompanyId } = useCompany();
@@ -2536,32 +2564,37 @@ export function PromptsTab({
     detail: selectedFileDetail,
     summary: selectedFileSummary,
   });
-  // A bundle the server recovered from disk is display-only: adapter_config is still empty and the
-  // runtime loads nothing. Without this the draft always equals the recovered state, so Save never
-  // appears and the board cannot persist it from the UI at all (VANA-4500).
   const bundleConfigPersisted = bundle?.configPersisted ?? true;
   const bundleDirty = Boolean(
     bundleDraft &&
       (
-        !bundleConfigPersisted ||
         bundleDraft.mode !== persistedMode ||
         bundleDraft.rootPath !== persistedRootPath ||
         bundleDraft.entryFile !== (bundle?.entryFile ?? "AGENTS.md")
       ),
   );
+  // A bundle the server recovered from disk is display-only: adapter_config is still empty and the
+  // runtime loads nothing. The draft always equals the recovered state, so without this there is no
+  // difference to detect, Save never appears, and the board cannot persist it from the UI at all
+  // (VANA-4500). It is deliberately not folded into bundleDirty: nothing was edited, so the
+  // discard-confirm guards must stay disarmed and Cancel must stay hidden.
+  const bundleNeedsPersist = Boolean(bundleDraft) && !bundleConfigPersisted;
   const fileDirty = draft !== null && draft !== currentContent;
-  const isDirty = bundleDirty || fileDirty;
+  const editDirty = bundleDirty || fileDirty;
+  const isDirty = editDirty || bundleNeedsPersist;
   const isSaving = updateBundle.isPending || saveFile.isPending || deleteFile.isPending || awaitingRefresh;
 
   useEffect(() => { onSavingChange(isSaving); }, [onSavingChange, isSaving]);
-  useEffect(() => { onDirtyChange(isDirty); }, [onDirtyChange, isDirty]);
+  useEffect(() => { onDirtyChange(editDirty); }, [onDirtyChange, editDirty]);
+  useEffect(() => { onPersistPendingChange(bundleNeedsPersist); }, [onPersistPendingChange, bundleNeedsPersist]);
+  useEffect(() => () => { onPersistPendingChange(false); }, [onPersistPendingChange]);
 
   useEffect(() => {
     onSaveActionChange(isDirty ? () => {
       const save = async () => {
         const shouldClearLegacy =
           Boolean(bundle?.legacyPromptTemplateActive) || Boolean(bundle?.legacyBootstrapPromptTemplateActive);
-        if (bundleDirty && bundleDraft) {
+        if ((bundleDirty || bundleNeedsPersist) && bundleDraft) {
           await updateBundle.mutateAsync({
             mode: bundleDraft.mode,
             rootPath: bundleDraft.mode === "external" ? bundleDraft.rootPath : null,
@@ -2582,6 +2615,7 @@ export function PromptsTab({
     bundle,
     bundleDirty,
     bundleDraft,
+    bundleNeedsPersist,
     displayValue,
     fileDirty,
     isDirty,
@@ -2592,7 +2626,7 @@ export function PromptsTab({
   ]);
 
   useEffect(() => {
-    onCancelActionChange(isDirty ? () => {
+    onCancelActionChange(editDirty ? () => {
       setDraft(null);
       if (bundle) {
         setBundleDraft({
@@ -2602,7 +2636,7 @@ export function PromptsTab({
         });
       }
     } : null);
-  }, [bundle, isDirty, onCancelActionChange, persistedMode, persistedRootPath]);
+  }, [bundle, editDirty, onCancelActionChange, persistedMode, persistedRootPath]);
 
   const handleSeparatorDrag = useCallback((event: React.MouseEvent) => {
     event.preventDefault();
@@ -2656,10 +2690,18 @@ export function PromptsTab({
       {bundle && !bundleConfigPersisted && (
         <div
           data-testid="instructions-unpersisted-banner"
-          className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-100"
+          className="space-y-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-100"
         >
-          This bundle is not saved to the agent config yet — the mode and paths shown below were recovered from disk.
-          Until you press Save, runs of this agent start with no instructions loaded.
+          <p>
+            The agent config does not point at this bundle yet, so runs of this agent start with no instructions
+            loaded. Press Save to store the mode and paths shown below.
+          </p>
+          <p className="font-mono opacity-80">
+            instructionsFilePath: {bundle.persistedConfig.instructionsFilePath ?? "(unset)"}
+            {" · "}mode: {bundle.persistedConfig.mode ?? "(unset)"}
+            {" · "}root: {bundle.persistedConfig.rootPath ?? "(unset)"}
+            {" · "}entry: {bundle.persistedConfig.entryFile ?? "(unset)"}
+          </p>
         </div>
       )}
       <p className="text-xs text-muted-foreground">

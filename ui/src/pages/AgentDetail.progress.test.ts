@@ -13,6 +13,7 @@ import {
   restoreAgentConfigHistoryEntry,
   runDetailRefetchIntervalMs,
   shouldPollRunShellLog,
+  shouldShowAgentConfigActionBar,
   syncAgentRouteAfterRename,
 } from "./AgentDetail";
 
@@ -32,6 +33,18 @@ describe("agent detail tabs", () => {
     expect(confirmAgentConfigNavigation(true, confirm)).toBe(true);
     expect(confirmAgentConfigNavigation(false, confirm)).toBe(true);
     expect(confirm).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows the Save bar for an unpersisted bundle without arming the discard guard", () => {
+    const base = { activeView: "instructions", configDirty: false, configPersistPending: false, configSaving: false };
+
+    // The only signal is "this bundle is not persisted yet" — the bar must still appear, or the
+    // board has no way to save a recovered instructions bundle at all (VANA-4500).
+    expect(shouldShowAgentConfigActionBar({ ...base, configPersistPending: true })).toBe(true);
+    expect(shouldShowAgentConfigActionBar(base)).toBe(false);
+    expect(shouldShowAgentConfigActionBar({ ...base, configDirty: true })).toBe(true);
+    expect(shouldShowAgentConfigActionBar({ ...base, configSaving: true })).toBe(true);
+    expect(shouldShowAgentConfigActionBar({ ...base, activeView: "dashboard", configPersistPending: true })).toBe(false);
   });
 
   it("restores the prior history entry when Back or Forward navigation is rejected", () => {

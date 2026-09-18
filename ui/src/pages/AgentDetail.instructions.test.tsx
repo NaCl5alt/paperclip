@@ -218,6 +218,7 @@ describe("PromptsTab instruction editor", () => {
   let root: Root | null;
   let queryClient: QueryClient;
   let saveAction: (() => void) | null;
+  let cancelAction: (() => void) | null;
 
   beforeEach(() => {
     container = document.createElement("div");
@@ -227,6 +228,7 @@ describe("PromptsTab instruction editor", () => {
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
     saveAction = null;
+    cancelAction = null;
     markdownEditorRenderMock.mockClear();
     Object.values(mockAgentsApi).forEach((mock) => mock.mockReset());
     mockAgentsApi.updateInstructionsBundle.mockResolvedValue({});
@@ -277,8 +279,9 @@ describe("PromptsTab instruction editor", () => {
             companyId={props.companyId ?? "company-1"}
             onDirtyChange={props.onDirtyChange ?? vi.fn()}
             onSaveActionChange={props.onSaveActionChange ?? ((next) => { saveAction = next; })}
-            onCancelActionChange={props.onCancelActionChange ?? vi.fn()}
+            onCancelActionChange={props.onCancelActionChange ?? ((next) => { cancelAction = next; })}
             onSavingChange={props.onSavingChange ?? vi.fn()}
+            onPersistPendingChange={props.onPersistPendingChange ?? vi.fn()}
           />
         </QueryClientProvider>,
       );
@@ -396,20 +399,25 @@ describe("PromptsTab instruction editor", () => {
   it("offers Save and warns when the bundle was only recovered from disk", async () => {
     const summary = makeSummary("AGENTS.md", "AGENTS.md");
     const onDirtyChange = vi.fn();
+    const onPersistPendingChange = vi.fn();
     await renderPromptsTab(
       makeBundle("AGENTS.md", [summary], {
         configPersisted: false,
         persistedConfig: { mode: null, rootPath: null, entryFile: null, instructionsFilePath: null },
       }),
       { "AGENTS.md": makeDetail(summary, "# Recovered") },
-      { onDirtyChange },
+      { onDirtyChange, onPersistPendingChange },
     );
 
     await waitFor(() => {
       expect(container.querySelector('[data-testid="instructions-unpersisted-banner"]')).not.toBeNull();
       expect(saveAction).not.toBeNull();
     });
-    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    // Save is offered, but nothing was edited: the discard-confirm guards must stay disarmed and
+    // Cancel must stay hidden, because there is no edit to discard.
+    expect(onPersistPendingChange).toHaveBeenLastCalledWith(true);
+    expect(onDirtyChange).not.toHaveBeenCalledWith(true);
+    expect(cancelAction).toBeNull();
 
     await act(async () => {
       saveAction?.();
@@ -452,10 +460,11 @@ describe("PromptsTab instruction editor", () => {
   it("keeps a persisted bundle clean with no unsaved-state banner", async () => {
     const summary = makeSummary("AGENTS.md", "AGENTS.md");
     const onDirtyChange = vi.fn();
+    const onPersistPendingChange = vi.fn();
     await renderPromptsTab(
       makeBundle("AGENTS.md", [summary]),
       { "AGENTS.md": makeDetail(summary, "# Persisted") },
-      { onDirtyChange },
+      { onDirtyChange, onPersistPendingChange },
     );
 
     await waitFor(() => {
@@ -464,5 +473,56 @@ describe("PromptsTab instruction editor", () => {
     expect(container.querySelector('[data-testid="instructions-unpersisted-banner"]')).toBeNull();
     expect(saveAction).toBeNull();
     expect(onDirtyChange).not.toHaveBeenCalledWith(true);
+    expect(onPersistPendingChange).not.toHaveBeenCalledWith(true);
+  });
+
+  it("still arms the unsaved-changes guard when the file content is actually edited", async () => {
+    const summary = makeSummary("AGENTS.md", "AGENTS.md");
+    const onDirtyChange = vi.fn();
+    const onPersistPendingChange = vi.fn();
+    await renderPromptsTab(
+      makeBundle("AGENTS.md", [summary]),
+      { "AGENTS.md": makeDetail(summary, "# Before") },
+      { onDirtyChange, onPersistPendingChange },
+    );
+
+    const editor = await waitFor(() => {
+      const candidate = container.querySelector<HTMLTextAreaElement>('[data-testid="markdown-editor"]');
+      expect(candidate).not.toBeNull();
+      return candidate!;
+    });
+    await act(async () => {
+      setNativeValue(editor, "# After");
+    });
+    await flushReact();
+
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+    expect(onPersistPendingChange).not.toHaveBeenCalledWith(true);
+    expect(cancelAction).not.toBeNull();
+  });
+
+  it("shows the persisted adapter config values in the unsaved banner", async () => {
+    const summary = makeSummary("AGENTS.md", "AGENTS.md");
+    await renderPromptsTab(
+      makeBundle("AGENTS.md", [summary], {
+        configPersisted: false,
+        persistedConfig: {
+          mode: "external",
+          rootPath: "/somewhere/else",
+          entryFile: "OTHER.md",
+          instructionsFilePath: null,
+        },
+      }),
+      { "AGENTS.md": makeDetail(summary, "# Recovered") },
+    );
+
+    const banner = await waitFor(() => {
+      const candidate = container.querySelector('[data-testid="instructions-unpersisted-banner"]');
+      expect(candidate).not.toBeNull();
+      return candidate!;
+    });
+    expect(banner.textContent).toContain("instructionsFilePath: (unset)");
+    expect(banner.textContent).toContain("/somewhere/else");
+    expect(banner.textContent).toContain("OTHER.md");
   });
 });
