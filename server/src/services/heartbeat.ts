@@ -497,6 +497,25 @@ const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_WAKE_REASON = "transient_failure_retry";
 // configured recovery fallback agent instead of waiting for the deferred retry.
 export const TRANSIENT_UPSTREAM_RECOVERY_FALLBACK_DEFERRAL_THRESHOLD_MS = 5 * 60 * 1000;
 export const TRANSIENT_UPSTREAM_RECOVERY_FALLBACK_WAKE_SOURCE = "heartbeat.transient_upstream_recovery_fallback";
+// VANA-4491: the run-event message the immediate recovery-fallback handoff writes.
+// Shared by the handoff append and the hop-budget count so the two never drift.
+export const RECOVERY_FALLBACK_HANDOFF_EVENT_MESSAGE =
+  "Issue was handed off to the configured recovery fallback agent after transient upstream failures";
+// VANA-4491: hop budget for the immediate recovery-fallback handoff. The prior
+// guard only rejected a 1-hop self-reference (`fallbackAgentId === agent.id`); it
+// had no per-issue hop cap, so a handoff↔stranded-reconciler ping-pong (or a
+// multi-hop fallback-graph cycle) could re-hand the same issue indefinitely
+// (observed: 25 hops on a single issue in 75 min). Once this many handoffs have
+// been recorded for one issue inside the window, stop handing off and block the
+// issue for the parent orch / board (VANA-2948 discipline #3).
+export const RECOVERY_FALLBACK_HANDOFF_HOP_WINDOW_MS = Math.max(
+  60_000,
+  Math.floor(asNumber(process.env.PAPERCLIP_RECOVERY_FALLBACK_HANDOFF_HOP_WINDOW_MS, 30 * 60 * 1000)),
+);
+export const RECOVERY_FALLBACK_HANDOFF_HOP_BUDGET = Math.max(
+  1,
+  Math.floor(asNumber(process.env.PAPERCLIP_RECOVERY_FALLBACK_HANDOFF_HOP_BUDGET, 3)),
+);
 const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS = BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS.length;
 export const INTERACTION_CONTINUATION_INFRA_RETRY_REASON = "interaction_continuation_infra_retry";
 export const INTERACTION_CONTINUATION_INFRA_WAKE_REASON = "interaction_continuation_infra_retry";
@@ -11480,6 +11499,37 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
 
     if (!issueId) return skipWithEvent("no_issue_context");
 
+    // VANA-4491: never fail a *recovery* run over to the fallback. A run woken by
+    // the stranded-issue recovery subsystem (source `issue_recovery_action` /
+    // wakeReason `source_scoped_recovery_action`) that itself dies with a
+    // transient-upstream error must be handled by that subsystem's own re-nudge /
+    // owner re-selection / board escalation — not by starting a *new* failover.
+    // Doing the failover here is what feeds the 3-minute handoff↔reconciler loop:
+    // the reconciler re-selects the broken owner, its recovery run fails, this
+    // path hands the issue back to the fallback, the reconciler reclaims it, and
+    // so on (measured: `source_scoped_recovery_action` was the single largest
+    // trigger of these handoffs). Recovery runs are the recovery mechanism; they
+    // are not eligible to spawn another one. This mirrors `isRecoveryActionDrivenRun`
+    // in recovery/successful-run-handoff.ts, which blocks the analogous
+    // recovery-run→successful-run-handoff ping-pong; the `recoveryActionId` marker
+    // is included so a future recovery producer that sets only that field cannot
+    // leak a failover past this guard.
+    const runSource = readNonEmptyString(contextSnapshot.source);
+    const runWakeReason = readNonEmptyString(contextSnapshot.wakeReason);
+    const runRecoveryActionId = readNonEmptyString(contextSnapshot.recoveryActionId);
+    if (
+      runSource === "issue_recovery_action" ||
+      runWakeReason === "source_scoped_recovery_action" ||
+      runRecoveryActionId !== null
+    ) {
+      return skipWithEvent("recovery_run_not_failed_over", {
+        issueId,
+        runSource,
+        runWakeReason,
+        runRecoveryActionId,
+      });
+    }
+
     const issue = await db
       .select()
       .from(issues)
@@ -11503,6 +11553,60 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     // against handing an issue that has since moved to another assignee.
     if (issue.status === "done" || issue.status === "cancelled") {
       return skipWithEvent("issue_not_live", { issueId, issueStatus: issue.status });
+    }
+
+    // VANA-4491: per-issue hop budget. Even for legitimate (non-recovery) runs,
+    // repeated failovers of the *same* issue inside a short window mean a loop
+    // rather than a recoverable transient failure — the assignee keeps being
+    // handed the issue and keeps failing, or a multi-hop fallback-graph cycle
+    // (e.g. rv-codex-recovery ⇄ rv-claude-fallback) keeps passing it around. The
+    // only prior guard was the 1-hop self-reference check. Once the budget is
+    // spent, stop handing off and block the issue for the parent orch / board
+    // (VANA-2948 discipline #3) instead of re-handing it indefinitely. The cap is
+    // window-scoped, so it is a rate limit, not a permanent stop: after the window
+    // ages out a fresh handoff is permitted again — enough to break the tight
+    // 3-minute loop while leaving a genuine later transient failure recoverable.
+    const hopWindowStart = new Date(input.now.getTime() - RECOVERY_FALLBACK_HANDOFF_HOP_WINDOW_MS);
+    const recentHandoffCount = await db
+      .select({ n: sql<number>`count(*)` })
+      .from(heartbeatRunEvents)
+      .where(
+        and(
+          eq(heartbeatRunEvents.companyId, run.companyId),
+          eq(heartbeatRunEvents.message, RECOVERY_FALLBACK_HANDOFF_EVENT_MESSAGE),
+          gte(heartbeatRunEvents.createdAt, hopWindowStart),
+          sql`${heartbeatRunEvents.payload} ->> 'issueId' = ${issueId}`,
+        ),
+      )
+      .then((rows) => Number(rows[0]?.n ?? 0));
+    if (recentHandoffCount >= RECOVERY_FALLBACK_HANDOFF_HOP_BUDGET) {
+      try {
+        await issuesSvc.update(issueId, { status: "blocked" });
+      } catch {
+        // Best-effort: the skip event below still records the exhaustion even if
+        // the status write races with a concurrent reconcile.
+      }
+      try {
+        await issuesSvc.addComment(
+          issueId,
+          [
+            "This issue hit the recovery-fallback hop budget: it was handed off to a recovery fallback agent too many times in a short window without making progress, which indicates a handoff loop rather than a recoverable transient failure.",
+            "",
+            `- Recent handoffs in the last ${Math.round(RECOVERY_FALLBACK_HANDOFF_HOP_WINDOW_MS / 60000)} min: \`${recentHandoffCount}\` (budget \`${RECOVERY_FALLBACK_HANDOFF_HOP_BUDGET}\`)`,
+            `- Last failing assignee: [${agent.name}](/agents/${agent.id})`,
+            "- Status set to `blocked`. A human or the parent orchestrator should choose the assignee and check whether the fallback graph is misconfigured before this issue is worked again.",
+          ].join("\n"),
+          { agentId: agent.id, runId: run.id },
+        );
+      } catch {
+        // Non-fatal: the skip event is the durable record.
+      }
+      return skipWithEvent("hop_budget_exhausted", {
+        issueId,
+        recentHandoffCount,
+        hopBudget: RECOVERY_FALLBACK_HANDOFF_HOP_BUDGET,
+        hopWindowMs: RECOVERY_FALLBACK_HANDOFF_HOP_WINDOW_MS,
+      });
     }
 
     const fallbackAgent = await getAgent(fallbackAgentId);
@@ -11541,7 +11645,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       eventType: "lifecycle",
       stream: "system",
       level: "warn",
-      message: "Issue was handed off to the configured recovery fallback agent after transient upstream failures",
+      message: RECOVERY_FALLBACK_HANDOFF_EVENT_MESSAGE,
       payload: {
         trigger: input.trigger,
         issueId,

@@ -31,6 +31,9 @@ import {
   INTERACTION_CONTINUATION_INFRA_WAKE_REASON,
   MAX_TURN_CONTINUATION_RETRY_REASON,
   MAX_TURN_CONTINUATION_WAKE_REASON,
+  RECOVERY_FALLBACK_HANDOFF_EVENT_MESSAGE,
+  RECOVERY_FALLBACK_HANDOFF_HOP_BUDGET,
+  RECOVERY_FALLBACK_HANDOFF_HOP_WINDOW_MS,
   TRANSIENT_UPSTREAM_RECOVERY_FALLBACK_DEFERRAL_THRESHOLD_MS,
   TRANSIENT_UPSTREAM_RECOVERY_FALLBACK_WAKE_SOURCE,
   buildPaperclipWakePayload,
@@ -2628,6 +2631,238 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       expect(issue?.assigneeAgentId).toBe(agentId);
     },
   );
+
+  // VANA-4491 (A1): a run woken by the stranded-issue recovery subsystem that
+  // itself dies with a transient-upstream error must NOT start a new failover.
+  // That is the move that feeds the 3-minute handoff↔reconciler loop: the
+  // reconciler re-selects the (broken) owner, its recovery run fails, and this
+  // path hands the issue to the fallback, which the reconciler then reclaims.
+  // The recovery subsystem owns its own re-nudge / owner re-selection / board
+  // escalation, so recovery runs are ineligible to spawn another failover.
+  it.each([
+    { label: "source=issue_recovery_action", source: "issue_recovery_action", wakeReason: "issue_assigned" },
+    { label: "wakeReason=source_scoped_recovery_action", source: undefined, wakeReason: "source_scoped_recovery_action" },
+  ])("does not fail a recovery run over to the fallback ($label)", async ({ source, wakeReason }) => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    const issueId = randomUUID();
+    const now = new Date("2026-04-21T09:00:00.000Z");
+    await seedRecoveryFallbackFixture({
+      companyId,
+      agentId,
+      runId,
+      issueId,
+      now,
+      scheduledRetryAttempt: BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS.length,
+    });
+    await db
+      .update(heartbeatRuns)
+      .set({ contextSnapshot: { issueId, wakeReason, ...(source ? { source } : {}) } })
+      .where(eq(heartbeatRuns.id, runId));
+
+    const exhausted = await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0.5 });
+
+    expect(exhausted.outcome).toBe("retry_exhausted");
+    if (exhausted.outcome !== "retry_exhausted") return;
+    expect(exhausted.recoveryFallback).toEqual({
+      outcome: "skipped",
+      reason: "recovery_run_not_failed_over",
+    });
+
+    const issue = await db
+      .select({ assigneeAgentId: issues.assigneeAgentId })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0] ?? null);
+    // Left with the original assignee; the recovery subsystem, not a fresh
+    // failover, must resolve it.
+    expect(issue?.assigneeAgentId).toBe(agentId);
+  });
+
+  // VANA-4491 (A2): once an issue has been handed off to a recovery fallback
+  // enough times inside the window, stop handing off and block it for the parent
+  // orch / board (VANA-2948 discipline #3) instead of re-handing it forever. The
+  // prior guard only rejected a 1-hop self-reference and had no per-issue cap.
+  it("stops handing off and blocks the issue once the hop budget is exhausted", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    const issueId = randomUUID();
+    const now = new Date("2026-04-21T09:00:00.000Z");
+    await seedRecoveryFallbackFixture({
+      companyId,
+      agentId,
+      runId,
+      issueId,
+      now,
+      scheduledRetryAttempt: BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS.length,
+    });
+    // A second, earlier run for the same issue — one of the counted handoff
+    // events is attributed to it, proving the hop count aggregates ACROSS runs
+    // (a spurious `runId` filter would drop it below budget and let the handoff
+    // through).
+    const olderRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: olderRunId,
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      status: "failed",
+      errorCode: "claude_transient_upstream",
+      finishedAt: new Date(now.getTime() - 10 * 60_000),
+      updatedAt: new Date(now.getTime() - 10 * 60_000),
+      createdAt: new Date(now.getTime() - 10 * 60_000),
+    });
+    // Record exactly `budget` prior handoffs for this issue inside the window,
+    // split across the two runs.
+    for (let i = 0; i < RECOVERY_FALLBACK_HANDOFF_HOP_BUDGET; i++) {
+      await db.insert(heartbeatRunEvents).values({
+        companyId,
+        runId: i === 0 ? olderRunId : runId,
+        agentId,
+        seq: 1000 + i,
+        eventType: "lifecycle",
+        stream: "system",
+        level: "warn",
+        message: RECOVERY_FALLBACK_HANDOFF_EVENT_MESSAGE,
+        payload: { issueId },
+        createdAt: new Date(now.getTime() - 60_000 * (i + 1)),
+      });
+    }
+
+    const exhausted = await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0.5 });
+
+    expect(exhausted.outcome).toBe("retry_exhausted");
+    if (exhausted.outcome !== "retry_exhausted") return;
+    expect(exhausted.recoveryFallback).toMatchObject({
+      outcome: "skipped",
+      reason: "hop_budget_exhausted",
+    });
+
+    const issue = await db
+      .select({ assigneeAgentId: issues.assigneeAgentId, status: issues.status })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0] ?? null);
+    // Not re-handed to the fallback...
+    expect(issue?.assigneeAgentId).toBe(agentId);
+    // ...and blocked so the parent orch / board decides.
+    expect(issue?.status).toBe("blocked");
+  });
+
+  // VANA-4491 (A2 negative): below the budget, a normal transient-upstream
+  // failure still fails over — the hop cap must not block the first legitimate
+  // handoff.
+  it("still hands off when prior handoffs are below the hop budget", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    const issueId = randomUUID();
+    const now = new Date("2026-04-21T09:00:00.000Z");
+    const { fallbackAgentId } = await seedRecoveryFallbackFixture({
+      companyId,
+      agentId,
+      runId,
+      issueId,
+      now,
+      scheduledRetryAttempt: BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS.length,
+    });
+    // One prior handoff — still under the default budget.
+    await db.insert(heartbeatRunEvents).values({
+      companyId,
+      runId,
+      agentId,
+      seq: 1,
+      eventType: "lifecycle",
+      stream: "system",
+      level: "warn",
+      message: RECOVERY_FALLBACK_HANDOFF_EVENT_MESSAGE,
+      payload: { issueId },
+      createdAt: new Date(now.getTime() - 60_000),
+    });
+
+    const exhausted = await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0.5 });
+
+    expect(exhausted.outcome).toBe("retry_exhausted");
+    if (exhausted.outcome !== "retry_exhausted") return;
+    expect(exhausted.recoveryFallback).toEqual({ outcome: "failed_over", fallbackAgentId, issueId });
+
+    const issue = await db
+      .select({ assigneeAgentId: issues.assigneeAgentId })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0] ?? null);
+    expect(issue?.assigneeAgentId).toBe(fallbackAgentId);
+  });
+
+  // VANA-4491 (A2 discriminating clauses): the hop count must only include
+  // handoffs for THIS issue and inside the window. Seed the current issue with
+  // budget-1 real handoffs (below budget → must fail over) alongside decoys that
+  // MUST NOT count: `budget` handoffs for a DIFFERENT issue in-window, and
+  // `budget` handoffs for THIS issue but OUT of window. If either the
+  // `payload->>'issueId'` filter or the `createdAt >= windowStart` filter were
+  // dropped, the decoys would push the count to/over budget and wrongly block.
+  it("counts only in-window handoffs for the same issue when applying the hop budget", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    const issueId = randomUUID();
+    const otherIssueId = randomUUID();
+    const now = new Date("2026-04-21T09:00:00.000Z");
+    const { fallbackAgentId } = await seedRecoveryFallbackFixture({
+      companyId,
+      agentId,
+      runId,
+      issueId,
+      now,
+      scheduledRetryAttempt: BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS.length,
+    });
+    let seq = 1;
+    const addHandoff = async (payloadIssueId: string, createdAt: Date) => {
+      await db.insert(heartbeatRunEvents).values({
+        companyId,
+        runId,
+        agentId,
+        seq: seq++,
+        eventType: "lifecycle",
+        stream: "system",
+        level: "warn",
+        message: RECOVERY_FALLBACK_HANDOFF_EVENT_MESSAGE,
+        payload: { issueId: payloadIssueId },
+        createdAt,
+      });
+    };
+    // Real, countable handoffs for this issue — kept strictly below budget.
+    for (let i = 0; i < RECOVERY_FALLBACK_HANDOFF_HOP_BUDGET - 1; i++) {
+      await addHandoff(issueId, new Date(now.getTime() - 60_000 * (i + 1)));
+    }
+    // Decoy 1: a different issue, in-window — must not count.
+    for (let i = 0; i < RECOVERY_FALLBACK_HANDOFF_HOP_BUDGET; i++) {
+      await addHandoff(otherIssueId, new Date(now.getTime() - 60_000 * (i + 1)));
+    }
+    // Decoy 2: this issue, but before the window opened — must not count.
+    for (let i = 0; i < RECOVERY_FALLBACK_HANDOFF_HOP_BUDGET; i++) {
+      await addHandoff(
+        issueId,
+        new Date(now.getTime() - RECOVERY_FALLBACK_HANDOFF_HOP_WINDOW_MS - 60_000 * (i + 1)),
+      );
+    }
+
+    const exhausted = await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0.5 });
+
+    expect(exhausted.outcome).toBe("retry_exhausted");
+    if (exhausted.outcome !== "retry_exhausted") return;
+    // budget-1 in-window same-issue handoffs → still below budget → fails over.
+    expect(exhausted.recoveryFallback).toEqual({ outcome: "failed_over", fallbackAgentId, issueId });
+
+    const issue = await db
+      .select({ assigneeAgentId: issues.assigneeAgentId })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0] ?? null);
+    expect(issue?.assigneeAgentId).toBe(fallbackAgentId);
+  });
 
   it("hands the issue off immediately when the upstream retry window is too far away", async () => {
     const companyId = randomUUID();
