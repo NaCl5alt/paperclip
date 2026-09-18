@@ -828,6 +828,7 @@ export type {
   ClearAgentErrorResponse,
   AgentPermissions,
   AgentInstructionsBundleMode,
+  AgentInstructionsPersistedConfig,
   AgentInstructionsFileSummary,
   AgentInstructionsFileDetail,
   AgentInstructionsBundle,

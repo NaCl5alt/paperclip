@@ -278,6 +278,7 @@ export type {
   AgentPermissions,
   AgentRuntimeConfig,
   AgentInstructionsBundleMode,
+  AgentInstructionsPersistedConfig,
   AgentInstructionsFileSummary,
   AgentInstructionsFileDetail,
   AgentInstructionsBundle,

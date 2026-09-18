@@ -50,6 +50,13 @@ export interface AgentInstructionsFileDetail extends AgentInstructionsFileSummar
   content: string;
 }
 
+export interface AgentInstructionsPersistedConfig {
+  mode: AgentInstructionsBundleMode | null;
+  rootPath: string | null;
+  entryFile: string | null;
+  instructionsFilePath: string | null;
+}
+
 export interface AgentInstructionsBundle {
   agentId: string;
   companyId: string;
@@ -59,6 +66,13 @@ export interface AgentInstructionsBundle {
   entryFile: string;
   resolvedEntryPath: string | null;
   editable: boolean;
+  /**
+   * False when the effective mode/root/entry above were recovered from disk rather than read from
+   * adapter_config. A recovered bundle renders like a configured one but the runtime still loads
+   * nothing, so the UI must surface it and let the board persist it (VANA-4500).
+   */
+  configPersisted: boolean;
+  persistedConfig: AgentInstructionsPersistedConfig;
   warnings: string[];
   legacyPromptTemplateActive: boolean;
   legacyBootstrapPromptTemplateActive: boolean;

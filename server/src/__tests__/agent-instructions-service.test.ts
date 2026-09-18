@@ -191,6 +191,104 @@ describe("agent instructions service", () => {
     expect(bundle.rootPath).toBe(managedRoot);
     expect(bundle.files.map((file) => file.path)).toEqual(["AGENTS.md"]);
     expect(exported.files).toEqual({ "AGENTS.md": "# Recovered Agent\n" });
+    // The recovered state is display-only: adapter_config is untouched, so the runtime still loads
+    // nothing. The bundle has to say so or the UI renders a configured-looking bundle it cannot save.
+    expect(bundle.configPersisted).toBe(false);
+    expect(bundle.persistedConfig).toEqual({
+      mode: null,
+      rootPath: null,
+      entryFile: null,
+      instructionsFilePath: null,
+    });
+  });
+
+  it("reports a configured managed bundle as persisted", async () => {
+    const paperclipHome = await makeTempDir("paperclip-agent-instructions-persisted-");
+    cleanupDirs.add(paperclipHome);
+    process.env.PAPERCLIP_HOME = paperclipHome;
+    process.env.PAPERCLIP_INSTANCE_ID = "test-instance";
+
+    const managedRoot = path.join(
+      paperclipHome,
+      "instances",
+      "test-instance",
+      "companies",
+      "company-1",
+      "agents",
+      "agent-1",
+      "instructions",
+    );
+    await fs.mkdir(managedRoot, { recursive: true });
+    await fs.writeFile(path.join(managedRoot, "AGENTS.md"), "# Configured Agent\n", "utf8");
+
+    const svc = agentInstructionsService();
+    const bundle = await svc.getBundle(makeAgent({
+      instructionsBundleMode: "managed",
+      instructionsRootPath: managedRoot,
+      instructionsEntryFile: "AGENTS.md",
+      instructionsFilePath: path.join(managedRoot, "AGENTS.md"),
+    }));
+
+    expect(bundle.configPersisted).toBe(true);
+    expect(bundle.persistedConfig).toEqual({
+      mode: "managed",
+      rootPath: managedRoot,
+      entryFile: "AGENTS.md",
+      instructionsFilePath: path.join(managedRoot, "AGENTS.md"),
+    });
+  });
+
+  it("reports a legacy instructionsFilePath-only agent as persisted", async () => {
+    const paperclipHome = await makeTempDir("paperclip-agent-instructions-legacy-");
+    const externalRoot = await makeTempDir("paperclip-agent-instructions-legacy-root-");
+    cleanupDirs.add(paperclipHome);
+    cleanupDirs.add(externalRoot);
+    process.env.PAPERCLIP_HOME = paperclipHome;
+    process.env.PAPERCLIP_INSTANCE_ID = "test-instance";
+
+    await fs.writeFile(path.join(externalRoot, "AGENTS.md"), "# Legacy Agent\n", "utf8");
+
+    const svc = agentInstructionsService();
+    const bundle = await svc.getBundle(makeAgent({
+      instructionsFilePath: path.join(externalRoot, "AGENTS.md"),
+    }));
+
+    expect(bundle.mode).toBe("external");
+    expect(bundle.configPersisted).toBe(true);
+    expect(bundle.persistedConfig.instructionsFilePath).toBe(path.join(externalRoot, "AGENTS.md"));
+    expect(bundle.persistedConfig.mode).toBeNull();
+  });
+
+  it("reports a bundle whose entry file drifted from instructionsFilePath as unpersisted", async () => {
+    const paperclipHome = await makeTempDir("paperclip-agent-instructions-drift-");
+    cleanupDirs.add(paperclipHome);
+    process.env.PAPERCLIP_HOME = paperclipHome;
+    process.env.PAPERCLIP_INSTANCE_ID = "test-instance";
+
+    const managedRoot = path.join(
+      paperclipHome,
+      "instances",
+      "test-instance",
+      "companies",
+      "company-1",
+      "agents",
+      "agent-1",
+      "instructions",
+    );
+    await fs.mkdir(managedRoot, { recursive: true });
+    await fs.writeFile(path.join(managedRoot, "ENTRY.md"), "# Drifted Agent\n", "utf8");
+
+    const svc = agentInstructionsService();
+    const bundle = await svc.getBundle(makeAgent({
+      instructionsBundleMode: "managed",
+      instructionsRootPath: managedRoot,
+      instructionsEntryFile: "AGENTS.md",
+      instructionsFilePath: path.join(managedRoot, "AGENTS.md"),
+    }));
+
+    expect(bundle.entryFile).toBe("ENTRY.md");
+    expect(bundle.configPersisted).toBe(false);
+    expect(bundle.persistedConfig.instructionsFilePath).toBe(path.join(managedRoot, "AGENTS.md"));
   });
 
   it("prefers the managed bundle on disk when managed metadata points at a stale root", async () => {

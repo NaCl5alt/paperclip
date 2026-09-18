@@ -50,6 +50,13 @@ type AgentInstructionsFileDetail = AgentInstructionsFileSummary & {
   editable: boolean;
 };
 
+type AgentInstructionsPersistedConfig = {
+  mode: BundleMode | null;
+  rootPath: string | null;
+  entryFile: string | null;
+  instructionsFilePath: string | null;
+};
+
 type AgentInstructionsBundle = {
   agentId: string;
   companyId: string;
@@ -59,6 +66,8 @@ type AgentInstructionsBundle = {
   entryFile: string;
   resolvedEntryPath: string | null;
   editable: boolean;
+  configPersisted: boolean;
+  persistedConfig: AgentInstructionsPersistedConfig;
   warnings: string[];
   legacyPromptTemplateActive: boolean;
   legacyBootstrapPromptTemplateActive: boolean;
@@ -329,6 +338,37 @@ async function recoverManagedBundleState(agent: AgentLike, state: BundleState): 
   };
 }
 
+function readPersistedConfig(config: Record<string, unknown>): AgentInstructionsPersistedConfig {
+  const modeRaw = asString(config[MODE_KEY]);
+  const rootRaw = asString(config[ROOT_KEY]);
+  const entryRaw = asString(config[ENTRY_KEY]);
+  const fileRaw = asString(config[FILE_KEY]);
+  let instructionsFilePath: string | null = null;
+  if (fileRaw) {
+    try {
+      instructionsFilePath = resolveLegacyInstructionsPath(fileRaw, config);
+    } catch {
+      instructionsFilePath = null;
+    }
+  }
+  return {
+    mode: isBundleMode(modeRaw) ? modeRaw : null,
+    rootPath: rootRaw ? resolveHomeAwarePath(rootRaw) : null,
+    entryFile: entryRaw,
+    instructionsFilePath,
+  };
+}
+
+/**
+ * True when adapter_config already points the runtime at the entry file this bundle describes.
+ * Recovered-from-disk state (VANA-4500) is display-only until it is written back, so the UI must
+ * be able to tell "configured" from "guessed" instead of rendering both as a clean managed bundle.
+ */
+function isConfigPersisted(persisted: AgentInstructionsPersistedConfig, state: BundleState): boolean {
+  if (!persisted.instructionsFilePath || !state.resolvedEntryPath) return false;
+  return path.resolve(persisted.instructionsFilePath) === path.resolve(state.resolvedEntryPath);
+}
+
 function toBundle(agent: AgentLike, state: BundleState, files: AgentInstructionsFileSummary[]): AgentInstructionsBundle {
   const nextFiles = [...files];
   if (state.legacyPromptTemplateActive && !nextFiles.some((file) => file.path === LEGACY_PROMPT_TEMPLATE_PATH)) {
@@ -345,6 +385,7 @@ function toBundle(agent: AgentLike, state: BundleState, files: AgentInstructions
     });
   }
   nextFiles.sort((left, right) => left.path.localeCompare(right.path));
+  const persistedConfig = readPersistedConfig(state.config);
   return {
     agentId: agent.id,
     companyId: agent.companyId,
@@ -354,6 +395,8 @@ function toBundle(agent: AgentLike, state: BundleState, files: AgentInstructions
     entryFile: state.entryFile,
     resolvedEntryPath: state.resolvedEntryPath,
     editable: Boolean(state.rootPath),
+    configPersisted: isConfigPersisted(persistedConfig, state),
+    persistedConfig,
     warnings: state.warnings,
     legacyPromptTemplateActive: state.legacyPromptTemplateActive,
     legacyBootstrapPromptTemplateActive: state.legacyBootstrapPromptTemplateActive,
