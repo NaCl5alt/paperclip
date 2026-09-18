@@ -198,6 +198,13 @@ function makeBundle(
     entryFile,
     resolvedEntryPath: `/paperclip/agents/agent-1/instructions/${entryFile}`,
     editable: true,
+    configPersisted: true,
+    persistedConfig: {
+      mode: "managed",
+      rootPath: "/paperclip/agents/agent-1/instructions",
+      entryFile,
+      instructionsFilePath: `/paperclip/agents/agent-1/instructions/${entryFile}`,
+    },
     warnings: [],
     legacyPromptTemplateActive: false,
     legacyBootstrapPromptTemplateActive: false,
@@ -385,5 +392,77 @@ describe("PromptsTab instruction editor", () => {
       expect(container.querySelector('[data-testid="markdown-editor"]')).toBeNull();
       expect(container.querySelector<HTMLTextAreaElement>('textarea[placeholder="File contents"]')?.value).toBe("raw instructions");
     });
+  });
+  it("offers Save and warns when the bundle was only recovered from disk", async () => {
+    const summary = makeSummary("AGENTS.md", "AGENTS.md");
+    const onDirtyChange = vi.fn();
+    await renderPromptsTab(
+      makeBundle("AGENTS.md", [summary], {
+        configPersisted: false,
+        persistedConfig: { mode: null, rootPath: null, entryFile: null, instructionsFilePath: null },
+      }),
+      { "AGENTS.md": makeDetail(summary, "# Recovered") },
+      { onDirtyChange },
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="instructions-unpersisted-banner"]')).not.toBeNull();
+      expect(saveAction).not.toBeNull();
+    });
+    expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+
+    await act(async () => {
+      saveAction?.();
+    });
+    await flushReact();
+
+    expect(mockAgentsApi.updateInstructionsBundle).toHaveBeenCalledWith(
+      "agent-1",
+      { mode: "managed", rootPath: null, entryFile: "AGENTS.md" },
+      "company-1",
+    );
+    expect(mockAgentsApi.saveInstructionsFile).not.toHaveBeenCalled();
+  });
+
+  it("re-selecting the current mode on a recovered bundle still leaves Save available", async () => {
+    const summary = makeSummary("AGENTS.md", "AGENTS.md");
+    await renderPromptsTab(
+      makeBundle("AGENTS.md", [summary], {
+        configPersisted: false,
+        persistedConfig: { mode: null, rootPath: null, entryFile: null, instructionsFilePath: null },
+      }),
+      { "AGENTS.md": makeDetail(summary, "# Recovered") },
+    );
+
+    await waitFor(() => {
+      expect(buttonByText(container, "Advanced")).not.toBeNull();
+    });
+    await act(async () => {
+      buttonByText(container, "Advanced").click();
+    });
+    await flushReact();
+    await act(async () => {
+      buttonByText(container, "Managed").click();
+    });
+    await flushReact();
+
+    expect(saveAction).not.toBeNull();
+  });
+
+  it("keeps a persisted bundle clean with no unsaved-state banner", async () => {
+    const summary = makeSummary("AGENTS.md", "AGENTS.md");
+    const onDirtyChange = vi.fn();
+    await renderPromptsTab(
+      makeBundle("AGENTS.md", [summary]),
+      { "AGENTS.md": makeDetail(summary, "# Persisted") },
+      { onDirtyChange },
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="markdown-editor"]')).not.toBeNull();
+    });
+    expect(container.querySelector('[data-testid="instructions-unpersisted-banner"]')).toBeNull();
+    expect(saveAction).toBeNull();
+    expect(onDirtyChange).not.toHaveBeenCalledWith(true);
   });
 });

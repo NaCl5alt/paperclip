@@ -2536,9 +2536,14 @@ export function PromptsTab({
     detail: selectedFileDetail,
     summary: selectedFileSummary,
   });
+  // A bundle the server recovered from disk is display-only: adapter_config is still empty and the
+  // runtime loads nothing. Without this the draft always equals the recovered state, so Save never
+  // appears and the board cannot persist it from the UI at all (VANA-4500).
+  const bundleConfigPersisted = bundle?.configPersisted ?? true;
   const bundleDirty = Boolean(
     bundleDraft &&
       (
+        !bundleConfigPersisted ||
         bundleDraft.mode !== persistedMode ||
         bundleDraft.rootPath !== persistedRootPath ||
         bundleDraft.entryFile !== (bundle?.entryFile ?? "AGENTS.md")
@@ -2646,6 +2651,15 @@ export function PromptsTab({
               {warning}
             </div>
           ))}
+        </div>
+      )}
+      {bundle && !bundleConfigPersisted && (
+        <div
+          data-testid="instructions-unpersisted-banner"
+          className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-100"
+        >
+          This bundle is not saved to the agent config yet — the mode and paths shown below were recovered from disk.
+          Until you press Save, runs of this agent start with no instructions loaded.
         </div>
       )}
       <p className="text-xs text-muted-foreground">
