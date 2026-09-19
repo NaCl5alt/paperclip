@@ -28,7 +28,6 @@ import {
   issueRelations,
   issueThreadInteractions,
   issues,
-  routines,
 } from "@paperclipai/db";
 import { AUTH_REQUIRED_ERROR_CODES } from "./account-failure-gate.js";
 import { SHARED_WORKSPACE_ISOLATION_FAILURE_CODE } from "../shared-workspace-writer.js";
@@ -364,7 +363,6 @@ function summarizeRunFailureForIssueComment(run: LatestIssueRun) {
   return null;
 }
 
-
 function didAutomaticRecoveryFail(
   latestRun: LatestIssueRun,
   expectedRetryReason: "assignment_recovery" | "issue_continuation_needed" | typeof EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
@@ -400,12 +398,6 @@ const TRANSIENT_INFRA_CONTINUATION_ERROR_CODES = new Set<string>([
   // directory nor is undone once it does free.
   SHARED_WORKSPACE_ISOLATION_FAILURE_CODE,
 ]);
-
-const TRANSIENT_UPSTREAM_FAILOVER_ERROR_CODES = new Set<string>([
-  "codex_transient_upstream",
-  "claude_transient_upstream",
-]);
-
 // Adapter-level failures where the run died inside the execution system itself
 // (not a per-issue application error). Routing the recovery notification to an
 // owner on the SAME adapter would make the notification run die the same way,
@@ -574,20 +566,6 @@ export function classifyAdapterFailureForRecovery(
   };
 }
 
-// Source-scoped stranded recovery actions previously enqueued a single owner
-// wake and never retried it, so a wake run that died (e.g. the owner shared the
-// same broken adapter) left the issue pending indefinitely. These bound a
-// re-nudge loop: re-fire the owner wake when it has gone stale, up to a cap,
-// then fall back to the original assignee / board escalation.
-const STRANDED_RECOVERY_RENUDGE_MAX_ATTEMPTS = Math.max(
-  1,
-  Math.floor(asNumber(process.env.PAPERCLIP_STRANDED_RECOVERY_RENUDGE_MAX_ATTEMPTS, 3)),
-);
-const STRANDED_RECOVERY_RENUDGE_STALE_MS = Math.max(
-  60_000,
-  Math.floor(asNumber(process.env.PAPERCLIP_STRANDED_RECOVERY_RENUDGE_STALE_MS, 60 * 60 * 1000)),
-);
-
 type ContinuationRetryClassification = {
   kind: "transient_infra" | "non_retryable" | "deliberate_wait_without_target" | "default";
   maxAttempts: number;
@@ -750,36 +728,6 @@ export function buildBlockedResumeComment(cancelledBlockers: CancelledBlockerRef
   }
   lines.push("", `_Resume rule version \`${BLOCKED_RESUME_RULE_VERSION}\`._`);
   return lines.join("\n");
-}
-
-function unwrapDatabaseConflictError(error: unknown) {
-  if (!error || typeof error !== "object") return null;
-
-  const candidate = error as {
-    code?: string;
-    constraint?: string;
-    constraint_name?: string;
-    message?: string;
-    cause?: unknown;
-  };
-
-  if (
-    typeof candidate.code === "string" ||
-    typeof candidate.constraint === "string" ||
-    typeof candidate.constraint_name === "string"
-  ) {
-    return candidate;
-  }
-
-  const cause = candidate.cause;
-  if (!cause || typeof cause !== "object") return candidate;
-
-  return cause as {
-    code?: string;
-    constraint?: string;
-    constraint_name?: string;
-    message?: string;
-  };
 }
 
 function isStrandedIssueRecoveryIssue(issue: Pick<typeof issues.$inferSelect, "originKind">) {
@@ -2649,118 +2597,6 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     ].join("\n");
   }
 
-  async function resolveStrandedIssueRecoveryOwnerAgentId(
-    issue: typeof issues.$inferSelect,
-    latestRun: LatestIssueRun = null,
-    preferredOwnerAgentId?: string | null,
-  ) {
-    const candidateIds: string[] = [];
-    if (preferredOwnerAgentId) candidateIds.push(preferredOwnerAgentId);
-    if (issue.assigneeAgentId) {
-      const assignee = await getAgent(issue.assigneeAgentId);
-      const latestRunErrorCode = readNonEmptyString(latestRun?.errorCode);
-      if (assignee && latestRunErrorCode && TRANSIENT_UPSTREAM_FAILOVER_ERROR_CODES.has(latestRunErrorCode)) {
-        const fallbackAgentId = readNonEmptyString(parseObject(assignee.adapterConfig).recoveryFallbackAgentId);
-        if (fallbackAgentId && fallbackAgentId !== assignee.id) candidateIds.push(fallbackAgentId);
-      }
-      if (assignee?.reportsTo) candidateIds.push(assignee.reportsTo);
-    }
-    if (issue.createdByAgentId) {
-      const creator = await getAgent(issue.createdByAgentId);
-      if (creator?.reportsTo) candidateIds.push(creator.reportsTo);
-      candidateIds.push(issue.createdByAgentId);
-    }
-
-    const roleCandidates = await db
-      .select()
-      .from(agents)
-      .where(and(eq(agents.companyId, issue.companyId), inArray(agents.role, ["cto", "ceo"])))
-      .orderBy(sql`case when ${agents.role} = 'cto' then 0 else 1 end`, asc(agents.createdAt));
-    candidateIds.push(...roleCandidates.map((agent) => agent.id));
-    if (issue.assigneeAgentId) candidateIds.push(issue.assigneeAgentId);
-
-    // When the stranded run died from an adapter-level failure, prefer a
-    // recovery owner on a different adapter so the rescue notification does not
-    // die on the same broken execution system. Only fall back to a same-adapter
-    // owner when no healthy-adapter candidate is invokable.
-    const failingAdapterType = await resolveFailingAdapterType(latestRun);
-
-    const seen = new Set<string>();
-    let sameAdapterFallbackAgentId: string | null = null;
-    for (const agentId of candidateIds) {
-      if (seen.has(agentId)) continue;
-      seen.add(agentId);
-      const candidate = await getAgent(agentId);
-      if (!candidate || candidate.companyId !== issue.companyId) continue;
-      const budgetBlock = await budgets.getInvocationBlock(issue.companyId, candidate.id, {
-        issueId: issue.id,
-        projectId: issue.projectId,
-      });
-      if (!(await isAgentInvokable(candidate)) || budgetBlock) continue;
-      if (failingAdapterType && candidate.adapterType === failingAdapterType) {
-        if (!sameAdapterFallbackAgentId) sameAdapterFallbackAgentId = candidate.id;
-        continue;
-      }
-      return candidate.id;
-    }
-
-    return sameAdapterFallbackAgentId;
-  }
-
-  // Resolve the adapter type of the run that just stranded the issue, but only
-  // when it failed with an adapter-level error code (so callers can avoid
-  // re-routing recovery to the same broken adapter).
-  async function resolveFailingAdapterType(latestRun: LatestIssueRun): Promise<string | null> {
-    const errorCode = readNonEmptyString(latestRun?.errorCode);
-    if (!errorCode || !ADAPTER_FAILURE_ERROR_CODES.has(errorCode)) return null;
-    const runAgentId = readNonEmptyString(latestRun?.agentId);
-    if (!runAgentId) return null;
-    const runAgent = await getAgent(runAgentId);
-    return readNonEmptyString(runAgent?.adapterType) ?? null;
-  }
-
-  // Resolve the assignee that owned the issue before any automatic failover, so
-  // recovery can hand it back to its real owner. Prefer the structured
-  // `previousAssigneeAgentId` captured at failover; fall back to the routine
-  // owner for routine-execution issues (a cheap, reliable late fallback even
-  // when the structured field was never populated); otherwise the current
-  // assignee.
-  async function resolveOriginalAssigneeAgentId(
-    issue: typeof issues.$inferSelect,
-  ): Promise<string | null> {
-    const previousAssignee = readNonEmptyString(issue.previousAssigneeAgentId);
-    if (previousAssignee) return previousAssignee;
-
-    if (issue.originKind === "routine_execution") {
-      const routineId = readNonEmptyString(issue.originId);
-      if (routineId) {
-        const routine = await db
-          .select({ assigneeAgentId: routines.assigneeAgentId })
-          .from(routines)
-          .where(and(eq(routines.id, routineId), eq(routines.companyId, issue.companyId)))
-          .then((rows) => rows[0] ?? null);
-        const routineAssignee = readNonEmptyString(routine?.assigneeAgentId);
-        if (routineAssignee) return routineAssignee;
-      }
-    }
-
-    return readNonEmptyString(issue.assigneeAgentId) ?? null;
-  }
-
-  async function resolveInvokableRecoveryAgentId(
-    issue: typeof issues.$inferSelect,
-    agentId: string | null | undefined,
-  ) {
-    if (!agentId) return null;
-    const candidate = await getAgent(agentId);
-    if (!candidate || candidate.companyId !== issue.companyId) return null;
-    const budgetBlock = await budgets.getInvocationBlock(issue.companyId, candidate.id, {
-      issueId: issue.id,
-      projectId: issue.projectId,
-    });
-    return (await isAgentInvokable(candidate)) && !budgetBlock ? candidate.id : null;
-  }
-
   function resolveStrandedRecoveryRouting(input: {
     issue: typeof issues.$inferSelect;
     latestRun: LatestIssueRun;
@@ -2770,7 +2606,6 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
       returnOwnerAgentId: originalAgentId,
     };
   }
-
 
   function strandedRecoveryActionKind(cause: StrandedRecoveryCause) {
     return cause === SUCCESSFUL_RUN_MISSING_STATE_REASON
@@ -3611,7 +3446,6 @@ export function recoveryService(db: Db, deps: { enqueueWakeup: RecoveryWakeup })
     ]);
     return Boolean(run || wake);
   }
-
 
   async function reconcileActiveRecoveryActions() {
     const rows = await db
