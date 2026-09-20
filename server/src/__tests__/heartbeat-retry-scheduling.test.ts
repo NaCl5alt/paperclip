@@ -41,6 +41,13 @@ import {
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 const PROVIDER_QUOTA_TEST_ADAPTER = "provider_quota_test";
+// The recovery-fallback handoff wakes the fallback agent, and the afterEach
+// drain then executes that queued run for real. The fallback agent therefore
+// must never carry a live adapter type: a `claude_local` fallback agent spawns
+// an actual `claude --dangerously-skip-permissions` CLI against the developer's
+// own account, pointed at an API URL whose embedded Postgres is torn down
+// before the process can even read its issue.
+const RECOVERY_FALLBACK_TEST_ADAPTER = "recovery_fallback_test";
 
 if (!embeddedPostgresSupport.supported) {
   console.warn(
@@ -94,6 +101,21 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
         testedAt: new Date().toISOString(),
       }),
     });
+    registerServerAdapter({
+      type: RECOVERY_FALLBACK_TEST_ADAPTER,
+      execute: async () => ({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        resultJson: {},
+      }),
+      testEnvironment: async () => ({
+        adapterType: RECOVERY_FALLBACK_TEST_ADAPTER,
+        status: "pass",
+        checks: [],
+        testedAt: new Date().toISOString(),
+      }),
+    });
   }, 20_000);
 
   afterEach(async () => {
@@ -109,6 +131,7 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
 
   afterAll(async () => {
     unregisterServerAdapter(PROVIDER_QUOTA_TEST_ADAPTER);
+    unregisterServerAdapter(RECOVERY_FALLBACK_TEST_ADAPTER);
     await tempDb?.cleanup();
   });
 
@@ -2375,7 +2398,7 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       name: "RecoveryFallback",
       role: "engineer",
       status: "active",
-      adapterType: "claude_local",
+      adapterType: RECOVERY_FALLBACK_TEST_ADAPTER,
       adapterConfig: {},
       runtimeConfig: {
         heartbeat: {
