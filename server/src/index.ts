@@ -86,7 +86,7 @@ import {
 } from "./services/adapter-registry-bootstrap.js";
 import { createFeedbackTraceShareClientFromConfig } from "./services/feedback-share-client.js";
 import { buildRuntimeApiCandidateUrls, choosePrimaryRuntimeApiUrl } from "./runtime-api.js";
-import { isLoopbackHost, rewriteLoopbackUrlPort } from "./url-utils.js";
+import { isLoopbackHost, retargetApiUrlAfterPortFailover, rewriteLoopbackUrlPort } from "./url-utils.js";
 import { createPluginWorkerManager } from "./services/plugin-worker-manager.js";
 import {
   createDuplexAggregateByteLedgerTelemetry,
@@ -922,7 +922,22 @@ export async function startServer(): Promise<StartedServer> {
     bindHost: runtimeListenHost,
     port: listenPort,
   });
-  const configuredApiUrl = process.env.PAPERCLIP_API_URL?.trim() || runtimeApiUrl;
+  // An inherited PAPERCLIP_API_URL still wins over the derived URL, except when a
+  // port failover stranded it on the port we failed to get — that port now belongs
+  // to another process (often a second Paperclip checkout), and handing it to
+  // spawned agents points them at a foreign control plane.
+  const inheritedApiUrl = process.env.PAPERCLIP_API_URL?.trim() || undefined;
+  const overrideApiUrl = retargetApiUrlAfterPortFailover(
+    inheritedApiUrl,
+    requestedListenPort,
+    listenPort,
+  );
+  if (inheritedApiUrl && overrideApiUrl !== inheritedApiUrl) {
+    logger.warn(
+      `Inherited PAPERCLIP_API_URL pointed at the busy port; retargeting to the bound port (from=${inheritedApiUrl}, to=${overrideApiUrl})`,
+    );
+  }
+  const configuredApiUrl = overrideApiUrl || runtimeApiUrl;
   const runtimeApiCandidates = buildRuntimeApiCandidateUrls({
     preferredApiUrl: configuredApiUrl,
     authPublicBaseUrl: config.authPublicBaseUrl ?? null,

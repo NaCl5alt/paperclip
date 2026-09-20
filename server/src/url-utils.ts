@@ -55,3 +55,40 @@ export function rewriteLoopbackUrlPort(
     return rawUrl;
   }
 }
+
+/**
+ * Retarget an inherited `PAPERCLIP_API_URL` at the port the server actually bound,
+ * but only when a port failover stranded it.
+ *
+ * An explicit `PAPERCLIP_API_URL` override normally outranks the derived runtime
+ * URL — it is how an operator points agents at a reachable address when the derived
+ * one is not (BRO-1558). That precedence becomes a hazard on exactly one path: the
+ * requested port was busy, `detectPort` moved us to a free one, and the inherited
+ * override still names the *requested* port. That port now belongs to whoever took
+ * it — on a dev box, typically a second Paperclip checkout. Agents spawned with it
+ * authenticate against a foreign control plane and get 401s plus `404 Issue not
+ * found` for their own issues, with no signal that they are talking to the wrong
+ * instance.
+ *
+ * Only loopback overrides are retargeted (via {@link rewriteLoopbackUrlPort}), and
+ * only when the override's port matches the port we failed to get. An override
+ * naming any other port is a deliberate indirection — a proxy, a tunnel, a
+ * published address — and is left alone.
+ */
+export function retargetApiUrlAfterPortFailover(
+  rawUrl: string | undefined,
+  requestedPort: number,
+  boundPort: number,
+): string | undefined {
+  if (!rawUrl) return rawUrl;
+  if (requestedPort === boundPort) return rawUrl;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return rawUrl;
+  }
+  // A portless URL names a default port we never requested; leave it untouched.
+  if (!parsed.port || Number(parsed.port) !== requestedPort) return rawUrl;
+  return rewriteLoopbackUrlPort(rawUrl, boundPort);
+}
