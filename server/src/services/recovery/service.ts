@@ -2719,10 +2719,40 @@ function formatDuration(ms: number | null) {
     });
     const level = (evidence.silenceAgeMs ?? 0) >= ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS ? "critical" : "suspicious";
     if (existing) {
-      // Keep an open legacy evaluation readable: do not refresh its priority, re-comment on it,
-      // or re-escalate the source-issue thread on subsequent scans. Report it as existing and
-      // leave it untouched. (VANA-4531 reconcile: anti-churn invariant; the per-cycle re-priority
-      // and re-comment path was the observability-side churn implicated near the VANA-4491 loop.)
+      // Escalate exactly once when an open evaluation first crosses the critical threshold. Silent
+      // runs are usually detected at the suspicious threshold first, so the evaluation exists at
+      // `priority: "medium"` and would never surface its worsening without this branch. Bump its
+      // priority to high, drop a critical note on the evaluation issue, and escalate the source
+      // thread once. `existing.priority !== "high"` is the idempotency key: after the first
+      // escalation the priority is "high", so every later scan falls through to the untouched
+      // "existing" branch below and re-priority / re-comment never fire again.
+      //
+      // The board-restored escalation path (VANA-4531 reconcile) is escalate-*once*, not
+      // artifact-free: dropping it entirely left `result.escalated` permanently 0 and never
+      // notified the source owner that a run had worsened (VANA-4535). The genuine anti-churn
+      // requirement the board decision is orthogonal to is "do not re-priority / re-comment on
+      // *every* scan"; the unconditional per-cycle re-comment branch that used to sit here is the
+      // real churn and is intentionally NOT restored.
+      if (level === "critical" && existing.priority !== "high") {
+        await issuesSvc.update(existing.id, {
+          priority: "high",
+        });
+        await issuesSvc.addComment(existing.id, [
+          "Critical output silence threshold crossed.",
+          "",
+          `- Run: \`${input.run.id}\``,
+          `- Silent for: ${formatDuration(evidence.silenceAgeMs)}`,
+          `- Last output at: ${input.run.lastOutputAt?.toISOString() ?? "none recorded"}`,
+        ].join("\n"), { runId: input.run.id });
+        await ensureSourceIssueCommentedForStaleEvaluation({
+          sourceIssue,
+          evaluationIssue: existing,
+          run: input.run,
+        });
+        return { kind: "escalated" as const, evaluationIssueId: existing.id };
+      }
+      // Otherwise keep the open evaluation readable and untouched: no re-priority, no re-comment,
+      // no re-escalation on subsequent scans.
       return { kind: "existing" as const, evaluationIssueId: existing.id };
     }
 
@@ -2870,9 +2900,11 @@ function formatDuration(ms: number | null) {
       }
       const outcome = await createOrUpdateStaleRunEvaluation({ run, now });
       if (outcome.kind === "created") result.created += 1;
-      // Open legacy evaluations are now left readable rather than re-escalated (VANA-4531
-      // reconcile), so createOrUpdateStaleRunEvaluation no longer yields an "escalated" outcome;
-      // result.escalated therefore stays 0. The field is retained for callers/telemetry shape.
+      // An open evaluation that crosses the critical threshold is escalated once (priority bump +
+      // source-thread comment) before settling into the untouched "existing" state on later scans
+      // (VANA-4535). result.escalated therefore counts real first-time escalations and no longer
+      // stays a silent zero.
+      else if (outcome.kind === "escalated") result.escalated += 1;
       else if (outcome.kind === "existing") result.existing += 1;
       else if (outcome.kind === "folded") result.folded += 1;
       else result.skipped += 1;

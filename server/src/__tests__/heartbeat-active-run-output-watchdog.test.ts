@@ -559,18 +559,19 @@ describeEmbeddedPostgres("active-run output watchdog", () => {
     expect(await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, seeded.runId))).toHaveLength(1);
   });
 
-  it("keeps open legacy evaluations readable without refreshing or reprioritizing them", async () => {
+  it("escalates an open evaluation once when it crosses critical, then leaves it untouched", async () => {
     const now = new Date("2026-04-22T20:00:00.000Z");
     const seeded = await seedRunningRun({
       now,
       ageMs: ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS + 60_000,
     });
+    // A silent run is normally detected at the suspicious threshold first, so its evaluation issue
+    // already exists at priority "medium" when the silence later crosses the critical threshold.
     const evaluationIssueId = randomUUID();
-    const evaluationUpdatedAt = new Date("2026-04-20T12:00:00.000Z");
     await db.insert(issues).values({
       id: evaluationIssueId,
       companyId: seeded.companyId,
-      title: "Legacy silent-run evaluation",
+      title: "Silent-run evaluation (filed at suspicious level)",
       status: "todo",
       priority: "medium",
       assigneeAgentId: seeded.managerId,
@@ -580,7 +581,6 @@ describeEmbeddedPostgres("active-run output watchdog", () => {
       originId: seeded.runId,
       originRunId: seeded.runId,
       originFingerprint: `stale_active_run:${seeded.companyId}:${seeded.runId}`,
-      updatedAt: evaluationUpdatedAt,
     });
     const { enqueueWakeup, recovery } = createRecovery();
 
@@ -590,12 +590,32 @@ describeEmbeddedPostgres("active-run output watchdog", () => {
       evaluationIssueIdentifier: `${seeded.issuePrefix}-2`,
       evaluationIssueAssigneeAgentId: seeded.managerId,
     });
+
+    // First scan: the open evaluation crosses critical, so it escalates exactly once — priority
+    // bumps to high, a critical note is added to the evaluation issue, and the source thread gets a
+    // single escalation comment. result.escalated must actually report 1 (closing the telemetry
+    // silent-zero), not stay 0.
+    await expect(recovery.scanSilentActiveRuns({ now, companyId: seeded.companyId }))
+      .resolves.toMatchObject({ created: 0, existing: 0, escalated: 1 });
+    const [afterFirst] = await db.select().from(issues).where(eq(issues.id, evaluationIssueId));
+    expect(afterFirst).toMatchObject({ status: "todo", priority: "high", assigneeAgentId: seeded.managerId });
+    const evalCommentsAfterFirst = await db.select().from(issueComments).where(eq(issueComments.issueId, evaluationIssueId));
+    expect(evalCommentsAfterFirst).toHaveLength(1);
+    const sourceCommentsAfterFirst = await db.select().from(issueComments).where(eq(issueComments.issueId, seeded.issueId));
+    expect(sourceCommentsAfterFirst).toHaveLength(1);
+
+    // Second scan: `existing.priority === "high"` is the idempotency key, so nothing re-fires —
+    // the evaluation is reported as existing, its priority is untouched, and neither the evaluation
+    // nor the source thread gains another comment. This two-scan pin is the anti-churn invariant:
+    // without it, a per-cycle re-priority / re-comment path could slip back in unnoticed.
     await expect(recovery.scanSilentActiveRuns({ now, companyId: seeded.companyId }))
       .resolves.toMatchObject({ created: 0, existing: 1, escalated: 0 });
-    const [evaluation] = await db.select().from(issues).where(eq(issues.id, evaluationIssueId));
-    expect(evaluation).toMatchObject({ status: "todo", priority: "medium", assigneeAgentId: seeded.managerId });
-    expect(evaluation?.updatedAt.toISOString()).toBe(evaluationUpdatedAt.toISOString());
-    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, evaluationIssueId))).toHaveLength(0);
+    const [afterSecond] = await db.select().from(issues).where(eq(issues.id, evaluationIssueId));
+    expect(afterSecond).toMatchObject({ status: "todo", priority: "high", assigneeAgentId: seeded.managerId });
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, evaluationIssueId))).toHaveLength(1);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, seeded.issueId))).toHaveLength(1);
+    // Escalation reuses the existing evaluation issue — it neither creates review work nor re-wakes
+    // the owner through the recovery enqueue path (the source-thread comment carries the signal).
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, seeded.companyId))).toHaveLength(0);
     expect(enqueueWakeup).not.toHaveBeenCalled();
 
