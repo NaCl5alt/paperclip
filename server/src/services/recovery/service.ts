@@ -2666,6 +2666,10 @@ function formatDuration(ms: number | null) {
           now: input.now,
         });
       }
+      // Terminal source without durable same-run evidence: the source issue already reached a
+      // terminal disposition, so filing a fresh stale-run evaluation for it is churn, not signal.
+      // Skip rather than escalate. (VANA-4531 reconcile: anti-churn invariant.)
+      return { kind: "skipped" as const };
     }
 
     // Idle output is expected when the source issue is blocked — skip ticket creation entirely.
@@ -2678,50 +2682,29 @@ function formatDuration(ms: number | null) {
       return { kind: "skipped" as const };
     }
 
-    // Dedup: if a prior evaluation issue for this run was closed `done` on the board
-    // without going through the watchdog decision API, no dismissed_false_positive record exists
-    // and the watchdog would re-fire every cycle. Auto-record the suppression now so future
-    // cycles skip immediately via hasDismissedFalsePositiveDecision.
+    // Dedup: if a prior evaluation issue for this run was closed on the board without going
+    // through the watchdog decision API, do not recreate it and do not auto-dismiss it. Recreation
+    // is already prevented on every future cycle by findClosedStaleRunEvaluation, so no
+    // dismissed_false_positive row is required; writing one would mutate watchdog state the board
+    // never asked for (churn, and a VANA-4491-adjacent auto-dismiss path). Simply skip.
     //
     // Exception: if any watchdog decision exists (snooze/continue), a human explicitly opted
-    // in to the watchdog lifecycle — honour that and allow re-arm as designed.
-    //
-    // Concurrency: the check-then-insert runs inside a transaction with a per-(company,run)
-    // advisory lock so two overlapping scans cannot both observe `hasAnyDecision = false`
-    // and both insert a dismissed_false_positive row. The table has no unique constraint
-    // on (companyId, runId, decision), so the advisory lock is the serialization point.
+    // in to the watchdog lifecycle — honour that and fall through to allow re-arm as designed.
+    // (VANA-4531 reconcile: anti-loop invariant — the assertion is canonical, the source complies.)
     const closedEvaluation = await findClosedStaleRunEvaluation(input.run.companyId, input.run.id);
     if (closedEvaluation) {
-      const autoDismissed = await db.transaction(async (tx) => {
-        await tx.execute(
-          sql`SELECT pg_advisory_xact_lock(hashtextextended(${`watchdog_dismiss:${input.run.companyId}:${input.run.id}`}, 0))`,
-        );
-        const hasAnyDecision = await tx
-          .select({ id: heartbeatRunWatchdogDecisions.id })
-          .from(heartbeatRunWatchdogDecisions)
-          .where(
-            and(
-              eq(heartbeatRunWatchdogDecisions.companyId, input.run.companyId),
-              eq(heartbeatRunWatchdogDecisions.runId, input.run.id),
-            ),
-          )
-          .limit(1)
-          .then((rows) => rows.length > 0);
-        if (hasAnyDecision) return false;
-        await tx.insert(heartbeatRunWatchdogDecisions).values({
-          companyId: input.run.companyId,
-          runId: input.run.id,
-          evaluationIssueId: closedEvaluation.id,
-          decision: "dismissed_false_positive",
-          snoozedUntil: null,
-          reason: `Auto-recorded: evaluation issue ${closedEvaluation.identifier} was closed as ${closedEvaluation.status} on the board without a watchdog decision.`,
-          createdByAgentId: null,
-          createdByUserId: null,
-          createdByRunId: null,
-        });
-        return true;
-      });
-      if (autoDismissed) {
+      const hasAnyDecision = await db
+        .select({ id: heartbeatRunWatchdogDecisions.id })
+        .from(heartbeatRunWatchdogDecisions)
+        .where(
+          and(
+            eq(heartbeatRunWatchdogDecisions.companyId, input.run.companyId),
+            eq(heartbeatRunWatchdogDecisions.runId, input.run.id),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows.length > 0);
+      if (!hasAnyDecision) {
         return { kind: "skipped" as const };
       }
     }
@@ -2736,31 +2719,10 @@ function formatDuration(ms: number | null) {
     });
     const level = (evidence.silenceAgeMs ?? 0) >= ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS ? "critical" : "suspicious";
     if (existing) {
-      if (level === "critical" && existing.priority !== "high") {
-        await issuesSvc.update(existing.id, {
-          priority: "high",
-        });
-        await issuesSvc.addComment(existing.id, [
-          "Critical output silence threshold crossed.",
-          "",
-          `- Run: \`${input.run.id}\``,
-          `- Silent for: ${formatDuration(evidence.silenceAgeMs)}`,
-          `- Last output at: ${input.run.lastOutputAt?.toISOString() ?? "none recorded"}`,
-        ].join("\n"), { runId: input.run.id });
-        await ensureSourceIssueCommentedForStaleEvaluation({
-          sourceIssue,
-          evaluationIssue: existing,
-          run: input.run,
-        });
-        return { kind: "escalated" as const, evaluationIssueId: existing.id };
-      }
-      if (level === "critical") {
-        await ensureSourceIssueCommentedForStaleEvaluation({
-          sourceIssue,
-          evaluationIssue: existing,
-          run: input.run,
-        });
-      }
+      // Keep an open legacy evaluation readable: do not refresh its priority, re-comment on it,
+      // or re-escalate the source-issue thread on subsequent scans. Report it as existing and
+      // leave it untouched. (VANA-4531 reconcile: anti-churn invariant; the per-cycle re-priority
+      // and re-comment path was the observability-side churn implicated near the VANA-4491 loop.)
       return { kind: "existing" as const, evaluationIssueId: existing.id };
     }
 
@@ -2908,7 +2870,9 @@ function formatDuration(ms: number | null) {
       }
       const outcome = await createOrUpdateStaleRunEvaluation({ run, now });
       if (outcome.kind === "created") result.created += 1;
-      else if (outcome.kind === "escalated") result.escalated += 1;
+      // Open legacy evaluations are now left readable rather than re-escalated (VANA-4531
+      // reconcile), so createOrUpdateStaleRunEvaluation no longer yields an "escalated" outcome;
+      // result.escalated therefore stays 0. The field is retained for callers/telemetry shape.
       else if (outcome.kind === "existing") result.existing += 1;
       else if (outcome.kind === "folded") result.folded += 1;
       else result.skipped += 1;

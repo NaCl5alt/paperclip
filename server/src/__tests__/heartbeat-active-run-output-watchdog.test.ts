@@ -226,44 +226,83 @@ describeEmbeddedPostgres("active-run output watchdog", () => {
     {
       level: "suspicious" as const,
       ageMs: ACTIVE_RUN_OUTPUT_SUSPICION_THRESHOLD_MS + 60_000,
+      expectedPriority: "medium" as const,
+      expectsSourceEscalation: false,
     },
     {
       level: "critical" as const,
       ageMs: ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS + 60_000,
+      expectedPriority: "high" as const,
+      expectsSourceEscalation: true,
     },
-  ])("surfaces $level silence without creating recovery work", async ({ level, ageMs }) => {
-    const now = new Date("2026-04-22T20:00:00.000Z");
-    const seeded = await seedRunningRun({ now, ageMs });
-    const { enqueueWakeup, recovery } = createRecovery();
+  ])(
+    "creates one evaluation issue and wakes the owner for a $level silent run",
+    async ({ level, ageMs, expectedPriority, expectsSourceEscalation }) => {
+      const now = new Date("2026-04-22T20:00:00.000Z");
+      const seeded = await seedRunningRun({ now, ageMs });
+      const { enqueueWakeup, recovery } = createRecovery();
 
-    await expect(recovery.buildRunOutputSilence(
-      (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId)))[0]!,
-      now,
-    )).resolves.toMatchObject({
-      level,
-      silenceAgeMs: ageMs,
-      suspicionThresholdMs: ACTIVE_RUN_OUTPUT_SUSPICION_THRESHOLD_MS,
-      criticalThresholdMs: ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS,
-      evaluationIssueId: null,
-      evaluationIssueIdentifier: null,
-      evaluationIssueAssigneeAgentId: null,
-    });
+      await expect(recovery.buildRunOutputSilence(
+        (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId)))[0]!,
+        now,
+      )).resolves.toMatchObject({
+        level,
+        silenceAgeMs: ageMs,
+        suspicionThresholdMs: ACTIVE_RUN_OUTPUT_SUSPICION_THRESHOLD_MS,
+        criticalThresholdMs: ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS,
+      });
 
-    const first = await recovery.scanSilentActiveRuns({ now, companyId: seeded.companyId });
-    const second = await recovery.scanSilentActiveRuns({ now, companyId: seeded.companyId });
-    expect(first).toMatchObject({ scanned: 1, created: 0, existing: 0, escalated: 0, skipped: 1 });
-    expect(second).toMatchObject({ scanned: 1, created: 0, existing: 0, escalated: 0, skipped: 1 });
-    expect(first.evaluationIssueIds).toEqual([]);
-    expect(second.evaluationIssueIds).toEqual([]);
-    expect(enqueueWakeup).not.toHaveBeenCalled();
-    await expectNoReviewArtifacts(seeded);
+      // Board-restored behaviour (VANA-4493 / reconcile of VANA-4519 blocking A): a silent active
+      // run files exactly one evaluation issue and wakes its owner. Re-scanning is idempotent —
+      // the second pass reports the same evaluation as existing without creating a duplicate.
+      const first = await recovery.scanSilentActiveRuns({ now, companyId: seeded.companyId });
+      const second = await recovery.scanSilentActiveRuns({ now, companyId: seeded.companyId });
+      expect(first).toMatchObject({ scanned: 1, created: 1, existing: 0, skipped: 0 });
+      expect(second).toMatchObject({ scanned: 1, created: 0, existing: 1 });
+      expect(first.evaluationIssueIds).toHaveLength(1);
 
-    const decisions = await db
-      .select()
-      .from(heartbeatRunWatchdogDecisions)
-      .where(eq(heartbeatRunWatchdogDecisions.runId, seeded.runId));
-    expect(decisions).toHaveLength(0);
-  });
+      const evaluations = await db
+        .select()
+        .from(issues)
+        .where(and(
+          eq(issues.companyId, seeded.companyId),
+          eq(issues.originKind, "stale_active_run_evaluation"),
+        ));
+      expect(evaluations).toHaveLength(1);
+      expect(evaluations[0]).toMatchObject({
+        priority: expectedPriority,
+        assigneeAgentId: seeded.managerId,
+        originId: seeded.runId,
+        originFingerprint: `stale_active_run:${seeded.companyId}:${seeded.runId}`,
+      });
+      expect(["todo", "in_progress"]).toContain(evaluations[0]?.status);
+
+      // Evaluation issues are observability-only — they must never hard-block the source issue
+      // (the self-amplifying loop guarded here).
+      const blockerRelations = await db
+        .select()
+        .from(issueRelations)
+        .where(and(
+          eq(issueRelations.companyId, seeded.companyId),
+          eq(issueRelations.relatedIssueId, seeded.issueId),
+        ));
+      expect(blockerRelations).toHaveLength(0);
+      const [source] = await db.select().from(issues).where(eq(issues.id, seeded.issueId));
+      expect(source?.status).not.toBe("blocked");
+      expect(source?.assigneeAgentId).toBe(seeded.coderId);
+
+      // The owner is woken exactly once (on creation); the idempotent second scan does not re-wake.
+      expect(enqueueWakeup).toHaveBeenCalledTimes(1);
+      expect(enqueueWakeup.mock.calls[0]?.[0]).toBe(seeded.managerId);
+
+      // Critical silence also escalates once on the source-issue thread; suspicious does not.
+      const sourceComments = await db
+        .select({ id: issueComments.id })
+        .from(issueComments)
+        .where(eq(issueComments.issueId, seeded.issueId));
+      expect(sourceComments).toHaveLength(expectsSourceEscalation ? 1 : 0);
+    },
+  );
 
   it("keeps blocked and recovery-origin sources artifact-free", async () => {
     const now = new Date("2026-04-22T20:00:00.000Z");
@@ -329,7 +368,7 @@ describeEmbeddedPostgres("active-run output watchdog", () => {
     await expectNoReviewArtifacts(seeded);
   });
 
-  it("re-arms board continue decisions after 30 minutes without creating artifacts", async () => {
+  it("re-arms board continue decisions after the quiet window by filing a fresh evaluation", async () => {
     const now = new Date("2026-04-22T20:00:00.000Z");
     const seeded = await seedRunningRun({
       now,
@@ -349,18 +388,29 @@ describeEmbeddedPostgres("active-run output watchdog", () => {
     expect(decision.snoozedUntil?.toISOString()).toBe(rearmAt.toISOString());
     await expect(buildSummary(seeded.runId, new Date(rearmAt.getTime() - 1))).resolves.toMatchObject({
       level: "snoozed",
-      evaluationIssueId: null,
     });
     await expect(buildSummary(seeded.runId, new Date(rearmAt.getTime() + 1))).resolves.toMatchObject({
       level: "suspicious",
-      evaluationIssueId: null,
     });
+
+    // Inside the quiet window the run stays snoozed and no artifact is created or owner woken.
     await expect(recovery.scanSilentActiveRuns({ now: new Date(rearmAt.getTime() - 1), companyId: seeded.companyId }))
       .resolves.toMatchObject({ snoozed: 1, created: 0 });
-    await expect(recovery.scanSilentActiveRuns({ now: new Date(rearmAt.getTime() + 1), companyId: seeded.companyId }))
-      .resolves.toMatchObject({ skipped: 1, created: 0 });
     expect(enqueueWakeup).not.toHaveBeenCalled();
-    await expectNoReviewArtifacts(seeded);
+
+    // After the quiet window the continue decision re-arms: board-restored behaviour files a fresh
+    // evaluation issue rather than staying artifact-free (VANA-4493 / reconcile of VANA-4519).
+    await expect(recovery.scanSilentActiveRuns({ now: new Date(rearmAt.getTime() + 1), companyId: seeded.companyId }))
+      .resolves.toMatchObject({ created: 1 });
+    const evaluations = await db
+      .select()
+      .from(issues)
+      .where(and(
+        eq(issues.companyId, seeded.companyId),
+        eq(issues.originKind, "stale_active_run_evaluation"),
+      ));
+    expect(evaluations.filter((issue) => !["done", "cancelled"].includes(issue.status))).toHaveLength(1);
+    expect(enqueueWakeup).toHaveBeenCalledTimes(1);
   });
 
   it("permanently suppresses a run after a board false-positive decision", async () => {
