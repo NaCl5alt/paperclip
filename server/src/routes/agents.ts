@@ -2134,6 +2134,29 @@ export function agentRoutes(
     }
   }
 
+  // Instructions keys by location (top-level adapterConfig and each runtime
+  // model profile), so a config rollback can be checked for instructions changes.
+  function collectInstructionsConfig(config: { adapterConfig?: unknown; runtimeConfig?: unknown }) {
+    const pick = (adapterConfig: Record<string, unknown> | null) =>
+      Object.fromEntries(
+        KNOWN_INSTRUCTIONS_BUNDLE_KEYS
+          .filter((key) => adapterConfig?.[key] !== undefined)
+          .map((key) => [key, adapterConfig?.[key]]),
+      );
+    const collected: Record<string, Record<string, unknown>> = {
+      adapterConfig: pick(asRecord(config.adapterConfig)),
+    };
+    for (const entry of listRuntimeModelProfileAdapterConfigs(config.runtimeConfig)) {
+      collected[entry.path] = pick(entry.adapterConfig);
+    }
+    return Object.fromEntries(
+      Object.entries(collected)
+        .filter(([, keys]) => Object.keys(keys).length > 0)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([path, keys]) => [path, Object.fromEntries(Object.entries(keys).sort(([a], [b]) => a.localeCompare(b)))]),
+    );
+  }
+
   async function assertCanManageInstructionsPath(req: Request, targetAgent: { id: string; companyId: string }) {
     await assertCanApplyProtectedAgentChange(
       req,
@@ -3264,6 +3287,20 @@ export function agentRoutes(
     if (!existing) return;
     await assertCanUpdateAgent(req, existing);
 
+    // A rollback replaces adapterConfig/runtimeConfig wholesale, so it can drop
+    // or swap instructions config. Only the board may do that.
+    if (req.actor.type !== "board") {
+      const revision = await svc.getConfigRevision(id, revisionId);
+      const snapshot = asRecord(revision?.afterConfig);
+      if (
+        snapshot
+        && JSON.stringify(collectInstructionsConfig(snapshot))
+          !== JSON.stringify(collectInstructionsConfig(existing))
+      ) {
+        assertBoardManagesInstructions(req);
+      }
+    }
+
     const actor = getActorInfo(req);
     const updated = await svc.rollbackConfigRevision(id, revisionId, {
       agentId: actor.agentId,
@@ -4053,7 +4090,7 @@ export function agentRoutes(
       ) {
         // Replacing the config on the same adapter drops the instructions keys.
         // An adapter switch restores them via preserveInstructionsBundleConfig.
-        if (req.actor.type === "agent" && !changingAdapterType) {
+        if (req.actor.type !== "board" && !changingAdapterType) {
           throw forbidden(
             "Agent-authenticated callers cannot modify instructions path or bundle configuration (replaceAdapterConfig would remove it)",
           );

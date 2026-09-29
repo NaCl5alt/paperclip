@@ -6,6 +6,8 @@ const mockAgentService = vi.hoisted(() => ({
   getById: vi.fn(),
   update: vi.fn(),
   resolveByReference: vi.fn(),
+  getConfigRevision: vi.fn(),
+  rollbackConfigRevision: vi.fn(),
 }));
 
 const mockBuiltInAgentService = vi.hoisted(() => ({
@@ -668,6 +670,84 @@ describe("agent instructions bundle routes", () => {
         }),
         expect.any(Object),
       );
+    });
+
+    describe("config revision rollback", () => {
+      const REVISION_ID = "33333333-3333-4333-8333-333333333333";
+      const managedConfig = {
+        instructionsBundleMode: "managed",
+        instructionsRootPath: "/tmp/agent-1",
+        instructionsEntryFile: "AGENTS.md",
+        instructionsFilePath: "/tmp/agent-1/AGENTS.md",
+      };
+
+      function revisionWith(adapterConfig: Record<string, unknown>) {
+        return {
+          id: REVISION_ID,
+          agentId: AGENT_ID,
+          afterConfig: {
+            name: "Agent",
+            role: "engineer",
+            adapterType: "codex_local",
+            adapterConfig,
+            runtimeConfig: {},
+            budgetMonthlyCents: 0,
+          },
+        };
+      }
+
+      function rollback(baseUrl: string) {
+        return request(baseUrl).post(`/api/agents/${AGENT_ID}/config-revisions/${REVISION_ID}/rollback`);
+      }
+
+      beforeEach(() => {
+        mockAgentService.getById.mockResolvedValue({
+          ...makeAgent(),
+          adapterConfig: { ...managedConfig, model: "gpt-5.4" },
+        });
+        mockAgentService.rollbackConfigRevision.mockResolvedValue(makeAgent());
+      });
+
+      it("rejects granted agents rolling back to a revision without the instructions config", async () => {
+        mockAgentService.getConfigRevision.mockResolvedValue(revisionWith({ model: "gpt-5.4" }));
+
+        const res = await requestApp(await createApp(grantedAgentActor()), rollback);
+
+        expect(res.status, JSON.stringify(res.body)).toBe(403);
+        expect(res.body.error).toBe(BOARD_ONLY);
+        expect(mockAgentService.rollbackConfigRevision).not.toHaveBeenCalled();
+      });
+
+      it("rejects granted agents rolling back to a revision with a different instructions path", async () => {
+        mockAgentService.getConfigRevision.mockResolvedValue(revisionWith({
+          ...managedConfig,
+          instructionsFilePath: "/tmp/old/AGENTS.md",
+          model: "gpt-5.4",
+        }));
+
+        const res = await requestApp(await createApp(grantedAgentActor()), rollback);
+
+        expect(res.status, JSON.stringify(res.body)).toBe(403);
+        expect(mockAgentService.rollbackConfigRevision).not.toHaveBeenCalled();
+      });
+
+      it("lets granted agents roll back revisions that keep the instructions config", async () => {
+        mockAgentService.getConfigRevision.mockResolvedValue(revisionWith({ ...managedConfig, model: "gpt-5.2" }));
+
+        const res = await requestApp(await createApp(grantedAgentActor()), rollback);
+
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(mockAgentService.rollbackConfigRevision).toHaveBeenCalledWith(AGENT_ID, REVISION_ID, expect.any(Object));
+      });
+
+      it("lets the board roll back to a revision without the instructions config", async () => {
+        mockAgentService.getConfigRevision.mockResolvedValue(revisionWith({ model: "gpt-5.4" }));
+
+        const res = await requestApp(await createApp(), rollback);
+
+        expect(res.status, JSON.stringify(res.body)).toBe(200);
+        expect(mockAgentService.rollbackConfigRevision).toHaveBeenCalledWith(AGENT_ID, REVISION_ID, expect.any(Object));
+      });
     });
 
     it("keeps board writes to the bundle working", async () => {
