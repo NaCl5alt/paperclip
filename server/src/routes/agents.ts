@@ -68,6 +68,7 @@ import { isLoginCommandSupportedAdapterType } from "../services/login-command.js
 import {
   assertNoAgentHostWorkspaceCommandMutation,
   collectAgentAdapterWorkspaceCommandPaths,
+  collectAgentAdapterWorkspaceCommandValues,
 } from "./workspace-command-authz.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { environmentService } from "../services/environments.js";
@@ -2157,6 +2158,29 @@ export function agentRoutes(
     );
   }
 
+  // Host-executed workspace command values across top-level adapterConfig and
+  // each runtime model profile, keyed by path.
+  function collectWorkspaceCommandConfig(config: { adapterConfig?: unknown; runtimeConfig?: unknown }) {
+    const collected: Record<string, unknown> = {
+      ...collectAgentAdapterWorkspaceCommandValues(config.adapterConfig),
+    };
+    for (const entry of listRuntimeModelProfileAdapterConfigs(config.runtimeConfig)) {
+      Object.assign(collected, collectAgentAdapterWorkspaceCommandValues(entry.adapterConfig, entry.path));
+    }
+    return collected;
+  }
+
+  function listChangedWorkspaceCommandPaths(
+    before: { adapterConfig?: unknown; runtimeConfig?: unknown },
+    after: { adapterConfig?: unknown; runtimeConfig?: unknown },
+  ) {
+    const beforeValues = collectWorkspaceCommandConfig(before);
+    const afterValues = collectWorkspaceCommandConfig(after);
+    return [...new Set([...Object.keys(beforeValues), ...Object.keys(afterValues)])]
+      .filter((path) => JSON.stringify(beforeValues[path]) !== JSON.stringify(afterValues[path]))
+      .sort();
+  }
+
   async function assertCanManageInstructionsPath(req: Request, targetAgent: { id: string; companyId: string }) {
     await assertCanApplyProtectedAgentChange(
       req,
@@ -3288,7 +3312,8 @@ export function agentRoutes(
     await assertCanUpdateAgent(req, existing);
 
     // A rollback replaces adapterConfig/runtimeConfig wholesale, so it can drop
-    // or swap instructions config. Only the board may do that.
+    // or swap instructions config and host-executed workspace commands. Only
+    // the board may do that.
     if (req.actor.type !== "board") {
       const revision = await svc.getConfigRevision(id, revisionId);
       const snapshot = asRecord(revision?.afterConfig);
@@ -3298,6 +3323,12 @@ export function agentRoutes(
           !== JSON.stringify(collectInstructionsConfig(existing))
       ) {
         assertBoardManagesInstructions(req);
+      }
+      const changedWorkspaceCommandPaths = snapshot ? listChangedWorkspaceCommandPaths(existing, snapshot) : [];
+      if (changedWorkspaceCommandPaths.length > 0) {
+        throw forbidden(
+          `Agent keys cannot modify host-executed workspace commands (${changedWorkspaceCommandPaths.join(", ")}).`,
+        );
       }
     }
 

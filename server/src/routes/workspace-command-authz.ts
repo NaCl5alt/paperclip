@@ -64,6 +64,23 @@ export function collectAgentAdapterWorkspaceCommandPaths(
   );
 }
 
+// Host-executed workspace command values keyed by path, so a wholesale config
+// replacement (e.g. a config revision rollback) can be checked for changes.
+export function collectAgentAdapterWorkspaceCommandValues(
+  adapterConfig: unknown,
+  prefix = "adapterConfig",
+): Record<string, unknown> {
+  if (!isRecord(adapterConfig) || !isRecord(adapterConfig.workspaceStrategy)) return {};
+  const strategy = adapterConfig.workspaceStrategy;
+  const strategyPrefix = `${prefix}.workspaceStrategy`;
+  return Object.fromEntries(
+    collectWorkspaceStrategyCommandPaths(strategy, strategyPrefix).map((path) => [
+      path,
+      strategy[path.slice(strategyPrefix.length + 1)],
+    ]),
+  );
+}
+
 export function collectProjectExecutionWorkspaceCommandPaths(policy: unknown): string[] {
   if (!isRecord(policy)) return [];
   return collectWorkspaceStrategyCommandPaths(
