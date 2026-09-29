@@ -769,7 +769,10 @@ export async function startServer(): Promise<StartedServer> {
       logger.info({ backupDir: config.databaseBackupDir, trigger }, `${label} database backup starting`);
       // Read retention from Instance Settings (DB) so changes take effect without restart.
       const generalSettings = await backupSettingsSvc.getGeneral();
-      const retention = generalSettings.backupRetention;
+      const retention = {
+        ...generalSettings.backupRetention,
+        hourlyHours: config.databaseBackupHourlyRetentionHours,
+      };
 
       const result = await runDatabaseBackup({
         connectionString: activeDatabaseConnectionString,

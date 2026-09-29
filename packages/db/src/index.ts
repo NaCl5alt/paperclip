@@ -32,6 +32,14 @@ export {
   type RunDatabaseRestoreOptions,
 } from "./backup-lib.js";
 export {
+  planBackupPrune,
+  normalizeHourlyHours,
+  type BackupPruneDecision,
+  type BackupPruneEntry,
+  type BackupPruneTier,
+  type BackupRetentionTiers,
+} from "./backup-retention.js";
+export {
   createEmbeddedPostgresLogBuffer,
   formatEmbeddedPostgresError,
 } from "./embedded-postgres-error.js";

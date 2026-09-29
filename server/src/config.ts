@@ -68,6 +68,7 @@ export interface Config {
   databaseBackupEnabled: boolean;
   databaseBackupIntervalMinutes: number;
   databaseBackupRetentionDays: number;
+  databaseBackupHourlyRetentionHours?: number;
   databaseBackupDir: string;
   workspaceReaperCooldownDays: number;
   serveUi: boolean;
@@ -261,6 +262,17 @@ export function loadConfig(): Config {
       fileDatabaseBackup?.retentionDays ||
       7,
   );
+  // Optional hourly tier for backup pruning. Unset (or not a positive number)
+  // keeps the legacy retention: every backup inside the daily window is kept.
+  // When set, backups newer than this many hours are all kept and older ones
+  // inside the daily window are thinned to the newest per local calendar day.
+  const databaseBackupHourlyRetentionHoursRaw = Number(
+    process.env.PAPERCLIP_DB_BACKUP_HOURLY_RETENTION_HOURS?.trim() || Number.NaN,
+  );
+  const databaseBackupHourlyRetentionHours =
+    Number.isFinite(databaseBackupHourlyRetentionHoursRaw) && databaseBackupHourlyRetentionHoursRaw > 0
+      ? databaseBackupHourlyRetentionHoursRaw
+      : undefined;
   const databaseBackupDir = resolveHomeAwarePath(
     process.env.PAPERCLIP_DB_BACKUP_DIR ??
       fileDatabaseBackup?.dir ??
@@ -322,6 +334,7 @@ export function loadConfig(): Config {
     databaseBackupEnabled,
     databaseBackupIntervalMinutes,
     databaseBackupRetentionDays,
+    databaseBackupHourlyRetentionHours,
     databaseBackupDir,
     workspaceReaperCooldownDays,
     serveUi:
