@@ -566,4 +566,131 @@ describe("agent instructions bundle routes", () => {
     expect(res.body.adapterConfig.instructionsEntryFile).toBeUndefined();
     expect(res.body.adapterConfig.instructionsFilePath).toBeUndefined();
   });
+
+  describe("board-only instructions writes", () => {
+    const AGENT_ID = "11111111-1111-4111-8111-111111111111";
+    const BOARD_ONLY = "Only board-authenticated callers can manage instructions path or bundle configuration";
+
+    // The caller holds agents:configure (decide() allows), so a 403 here can
+    // only come from the actor-type guard, not from the grant check.
+    function grantedAgentActor() {
+      return {
+        type: "agent",
+        agentId: "ceo-agent",
+        companyId: "company-1",
+        source: "agent_key",
+      };
+    }
+
+    const writeRoutes: Array<[string, (baseUrl: string) => request.Test]> = [
+      ["PATCH /instructions-path", (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${AGENT_ID}/instructions-path`)
+        .send({ path: "/tmp/agent-1/AGENTS.md" })],
+      ["PATCH /instructions-bundle", (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${AGENT_ID}/instructions-bundle`)
+        .send({ mode: "external", rootPath: "/tmp/elsewhere", entryFile: "AGENTS.md" })],
+      ["PUT /instructions-bundle/file", (baseUrl) => request(baseUrl)
+        .put(`/api/agents/${AGENT_ID}/instructions-bundle/file`)
+        .send({ path: "AGENTS.md", content: "# Rewritten\n" })],
+      ["DELETE /instructions-bundle/file", (baseUrl) => request(baseUrl)
+        .delete(`/api/agents/${AGENT_ID}/instructions-bundle/file`)
+        .query({ path: "AGENTS.md" })],
+    ];
+
+    it.each(writeRoutes)("rejects granted agents on %s", async (_label, buildRequest) => {
+      const res = await requestApp(await createApp(grantedAgentActor()), buildRequest);
+
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(res.body.error).toBe(BOARD_ONLY);
+      expect(mockAgentInstructionsService.updateBundle).not.toHaveBeenCalled();
+      expect(mockAgentInstructionsService.writeFile).not.toHaveBeenCalled();
+      expect(mockAgentInstructionsService.deleteFile).not.toHaveBeenCalled();
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+      expect(mockLogActivity).not.toHaveBeenCalled();
+    });
+
+    it("rejects granted agents adding instructions keys through PATCH /agents/:id", async () => {
+      const res = await requestApp(await createApp(grantedAgentActor()), (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${AGENT_ID}`)
+        .send({ adapterConfig: { instructionsFilePath: "/tmp/elsewhere/AGENTS.md" } }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(res.body.error).toContain("Agent-authenticated callers cannot modify instructions path or bundle configuration");
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    });
+
+    it("rejects granted agents removing instructions keys with replaceAdapterConfig", async () => {
+      mockAgentService.getById.mockResolvedValue({
+        ...makeAgent(),
+        adapterConfig: {
+          instructionsBundleMode: "managed",
+          instructionsRootPath: "/tmp/agent-1",
+          instructionsEntryFile: "AGENTS.md",
+          instructionsFilePath: "/tmp/agent-1/AGENTS.md",
+          model: "gpt-5.4",
+        },
+      });
+
+      const res = await requestApp(await createApp(grantedAgentActor()), (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${AGENT_ID}`)
+        .send({ replaceAdapterConfig: true, adapterConfig: { model: "gpt-5.4" } }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(res.body.error).toContain("replaceAdapterConfig would remove it");
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    });
+
+    it("still lets granted agents replace config across an adapter switch that keeps instructions", async () => {
+      mockAgentService.getById.mockResolvedValue({
+        ...makeAgent(),
+        adapterType: "codex_local",
+        adapterConfig: {
+          instructionsBundleMode: "managed",
+          instructionsRootPath: "/tmp/agent-1",
+          instructionsEntryFile: "AGENTS.md",
+          instructionsFilePath: "/tmp/agent-1/AGENTS.md",
+          model: "gpt-5.4",
+        },
+      });
+
+      const res = await requestApp(await createApp(grantedAgentActor()), (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${AGENT_ID}`)
+        .send({ adapterType: "claude_local", replaceAdapterConfig: true, adapterConfig: { model: "claude-sonnet-4" } }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockAgentService.update).toHaveBeenCalledWith(
+        AGENT_ID,
+        expect.objectContaining({
+          adapterConfig: expect.objectContaining({
+            instructionsBundleMode: "managed",
+            instructionsFilePath: "/tmp/agent-1/AGENTS.md",
+          }),
+        }),
+        expect.any(Object),
+      );
+    });
+
+    it("keeps board writes to the bundle working", async () => {
+      mockAgentInstructionsService.updateBundle.mockResolvedValue({
+        bundle: { mode: "managed", rootPath: "/tmp/agent-1", entryFile: "AGENTS.md" },
+        adapterConfig: { instructionsBundleMode: "managed" },
+      });
+      mockAgentInstructionsService.deleteFile.mockResolvedValue({ bundle: { mode: "managed" } });
+
+      const patchRes = await requestApp(await createApp(), (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${AGENT_ID}/instructions-bundle`)
+        .send({ mode: "managed" }));
+      expect(patchRes.status, JSON.stringify(patchRes.body)).toBe(200);
+      expect(mockAgentInstructionsService.updateBundle).toHaveBeenCalled();
+
+      const deleteRes = await requestApp(await createApp(), (baseUrl) => request(baseUrl)
+        .delete(`/api/agents/${AGENT_ID}/instructions-bundle/file`)
+        .query({ path: "notes.md" }));
+      expect(deleteRes.status, JSON.stringify(deleteRes.body)).toBe(200);
+      expect(mockAgentInstructionsService.deleteFile).toHaveBeenCalledWith(
+        expect.objectContaining({ id: AGENT_ID }),
+        "notes.md",
+      );
+    });
+  });
 });

@@ -2125,6 +2125,15 @@ export function agentRoutes(
     throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
   }
 
+  // Instructions path, bundle configuration and bundle file contents are
+  // board-only. Every write route shares this guard so no sibling route can
+  // reach the same state with only an agents:configure grant.
+  function assertBoardManagesInstructions(req: Request) {
+    if (req.actor.type !== "board") {
+      throw forbidden("Only board-authenticated callers can manage instructions path or bundle configuration");
+    }
+  }
+
   async function assertCanManageInstructionsPath(req: Request, targetAgent: { id: string; companyId: string }) {
     await assertCanApplyProtectedAgentChange(
       req,
@@ -3745,9 +3754,7 @@ export function agentRoutes(
   });
 
   router.patch("/agents/:id/instructions-path", validate(updateAgentInstructionsPathSchema), async (req, res) => {
-    if (req.actor.type !== "board") {
-      throw forbidden("Only board-authenticated callers can manage instructions path or bundle configuration");
-    }
+    assertBoardManagesInstructions(req);
 
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
@@ -3833,6 +3840,7 @@ export function agentRoutes(
   });
 
   router.patch("/agents/:id/instructions-bundle", validate(updateAgentInstructionsBundleSchema), async (req, res) => {
+    assertBoardManagesInstructions(req);
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
@@ -3894,6 +3902,7 @@ export function agentRoutes(
   });
 
   router.put("/agents/:id/instructions-bundle/file", validate(upsertAgentInstructionsFileSchema), async (req, res) => {
+    assertBoardManagesInstructions(req);
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
@@ -3941,6 +3950,7 @@ export function agentRoutes(
   });
 
   router.delete("/agents/:id/instructions-bundle/file", async (req, res) => {
+    assertBoardManagesInstructions(req);
     const id = req.params.id as string;
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
     if (!existing) return;
@@ -4041,6 +4051,13 @@ export function agentRoutes(
           existingAdapterConfig[key] !== undefined && requestedAdapterConfig[key] === undefined,
         )
       ) {
+        // Replacing the config on the same adapter drops the instructions keys.
+        // An adapter switch restores them via preserveInstructionsBundleConfig.
+        if (req.actor.type === "agent" && !changingAdapterType) {
+          throw forbidden(
+            "Agent-authenticated callers cannot modify instructions path or bundle configuration (replaceAdapterConfig would remove it)",
+          );
+        }
         await assertCanManageInstructionsPath(req, existing);
       }
       let rawEffectiveAdapterConfig = requestedAdapterConfig ?? existingAdapterConfig;
