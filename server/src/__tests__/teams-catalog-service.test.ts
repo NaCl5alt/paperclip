@@ -182,7 +182,7 @@ describe("teamsCatalogService", () => {
         }),
         source: expect.objectContaining({ type: "inline" }),
       }),
-      { mode: "agent_safe", sourceCompanyId: "company-1" },
+      { mode: "agent_safe", sourceCompanyId: "company-1", allowHostWorkspaceCommands: false },
     );
   });
 
@@ -200,8 +200,31 @@ describe("teamsCatalogService", () => {
           agents: false,
         }),
       }),
-      { mode: "agent_safe", sourceCompanyId: "company-1" },
+      { mode: "agent_safe", sourceCompanyId: "company-1", allowHostWorkspaceCommands: false },
     );
+  });
+
+  it("allows host workspace commands in catalog imports only for board users", async () => {
+    const svc = teamsCatalogService({} as any);
+    const actors = [
+      [{ actorType: "agent", actorId: "agent-1", agentId: "agent-1" }, false],
+      [{ actorType: "user", actorId: "user-1", userId: "user-1" }, true],
+    ] as const;
+    for (const [actor, allowed] of actors) {
+      mockCompanyPortabilityService.previewImport.mockClear();
+      mockCompanyPortabilityService.importBundle.mockClear();
+
+      await svc.previewCatalogTeamImport("company-1", "content-machine", { actor });
+      await svc.installCatalogTeam("company-1", "core-exec-team", { actor });
+
+      const expected = expect.objectContaining({ mode: "agent_safe", allowHostWorkspaceCommands: allowed });
+      expect(mockCompanyPortabilityService.previewImport).toHaveBeenCalledTimes(2);
+      for (const call of mockCompanyPortabilityService.previewImport.mock.calls) {
+        expect(call[1]).toEqual(expected);
+      }
+      expect(mockCompanyPortabilityService.importBundle).toHaveBeenCalledTimes(1);
+      expect(mockCompanyPortabilityService.importBundle.mock.calls[0][2]).toEqual(expected);
+    }
   });
 
   it("preflights imports before installing catalog skills", async () => {
@@ -366,7 +389,7 @@ describe("teamsCatalogService", () => {
         secretValues: { "agent:ceo:OPENAI_API_KEY": "sk-imported" },
       }),
       null,
-      { mode: "agent_safe", sourceCompanyId: "company-1" },
+      { mode: "agent_safe", sourceCompanyId: "company-1", allowHostWorkspaceCommands: false },
     );
   });
 

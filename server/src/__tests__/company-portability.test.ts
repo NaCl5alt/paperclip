@@ -5492,6 +5492,145 @@ describe("company portability", () => {
     expect(preview.errors).toContain("Safe import does not allow project app workspace default setupCommand.");
   });
 
+  describe("host-executed workspace commands on agent-safe imports", () => {
+    function coderImport(extensionLines: string[], extra: Record<string, unknown> = {}) {
+      return {
+        source: {
+          type: "inline" as const,
+          files: {
+            "COMPANY.md": "---\nname: Import\nincludes:\n  - agents/coder/AGENTS.md\n---\n",
+            "agents/coder/AGENTS.md": "---\nname: Coder\nslug: coder\nkind: agent\n---\n\n# Coder\n",
+            ".paperclip.yaml": [
+              "schema: paperclip/v1",
+              "agents:",
+              "  coder:",
+              "    adapter:",
+              "      type: codex_local",
+              ...extensionLines,
+              "",
+            ].join("\n"),
+          },
+        },
+        include: { company: false, agents: true, projects: false, issues: false },
+        target: { mode: "existing_company" as const, companyId: "company-1" },
+        collisionStrategy: "rename" as const,
+        ...extra,
+      };
+    }
+
+    const topLevelCommand = [
+      "      config:",
+      "        workspaceStrategy:",
+      "          type: git_worktree",
+      "          provisionCommand: ./provision.sh",
+    ];
+    const modelProfileCommand = [
+      "      config: {}",
+      "    runtime:",
+      "      modelProfiles:",
+      "        cheap:",
+      "          adapterConfig:",
+      "            workspaceStrategy:",
+      "              teardownCommand: \"\"",
+    ];
+
+    beforeEach(() => {
+      agentSvc.list.mockResolvedValue([]);
+      agentSvc.create.mockImplementation(async (_companyId: string, input: Record<string, unknown>) => ({
+        id: "agent-imported",
+        name: input.name,
+        adapterType: input.adapterType,
+        adapterConfig: input.adapterConfig,
+        status: input.status,
+      }));
+    });
+
+    it("rejects a top-level adapterConfig command with 403 before creating the agent", async () => {
+      const portability = companyPortabilityService({} as any);
+      await expect(portability.importBundle(coderImport(topLevelCommand), null, {
+        mode: "agent_safe",
+        sourceCompanyId: "company-1",
+      })).rejects.toMatchObject({
+        status: 403,
+        message: expect.stringContaining("agents.coder.adapterConfig.workspaceStrategy.provisionCommand"),
+      });
+      expect(agentSvc.create).not.toHaveBeenCalled();
+    });
+
+    it("rejects a runtime model profile command even when its value is empty", async () => {
+      const portability = companyPortabilityService({} as any);
+      await expect(portability.importBundle(coderImport(modelProfileCommand), null, {
+        mode: "agent_safe",
+        sourceCompanyId: "company-1",
+      })).rejects.toMatchObject({
+        status: 403,
+        message: expect.stringContaining(
+          "agents.coder.runtimeConfig.modelProfiles.cheap.adapterConfig.workspaceStrategy.teardownCommand",
+        ),
+      });
+      expect(agentSvc.create).not.toHaveBeenCalled();
+    });
+
+    it("rejects a command supplied through request adapterOverrides", async () => {
+      const portability = companyPortabilityService({} as any);
+      await expect(portability.importBundle(coderImport(["      config: {}"], {
+        adapterOverrides: {
+          coder: {
+            adapterType: "codex_local",
+            adapterConfig: { workspaceStrategy: { runtimeProvisionCommand: "./run.sh" } },
+          },
+        },
+      }), null, {
+        mode: "agent_safe",
+        sourceCompanyId: "company-1",
+      })).rejects.toMatchObject({
+        status: 403,
+        message: expect.stringContaining("adapterOverrides.coder.adapterConfig.workspaceStrategy.runtimeProvisionCommand"),
+      });
+      expect(agentSvc.create).not.toHaveBeenCalled();
+    });
+
+    it("imports an agent without workspace commands on an agent-safe import", async () => {
+      const portability = companyPortabilityService({} as any);
+      const result = await portability.importBundle(coderImport([
+        "      config:",
+        "        workspaceStrategy:",
+        "          type: git_worktree",
+      ]), null, {
+        mode: "agent_safe",
+        sourceCompanyId: "company-1",
+      });
+      expect(result.agents).toEqual([expect.objectContaining({ slug: "coder", action: "created" })]);
+      expect(agentSvc.create).toHaveBeenCalledTimes(1);
+    });
+
+    it("lets a board caller import workspace commands on an agent-safe import", async () => {
+      const portability = companyPortabilityService({} as any);
+      await portability.importBundle(coderImport(topLevelCommand), "user-1", {
+        mode: "agent_safe",
+        sourceCompanyId: "company-1",
+        allowHostWorkspaceCommands: true,
+      });
+      expect(agentSvc.create).toHaveBeenCalledWith("company-1", expect.objectContaining({
+        adapterConfig: expect.objectContaining({
+          workspaceStrategy: expect.objectContaining({ provisionCommand: "./provision.sh" }),
+        }),
+      }));
+    });
+
+    it("reports the command paths on agent-safe import preview", async () => {
+      const portability = companyPortabilityService({} as any);
+      const preview = await portability.previewImport(coderImport(modelProfileCommand), {
+        mode: "agent_safe",
+        sourceCompanyId: "company-1",
+      });
+      expect(preview.errors).toContain(
+        "Safe import does not allow creating agents with host-executed workspace commands "
+          + "(agents.coder.runtimeConfig.modelProfiles.cheap.adapterConfig.workspaceStrategy.teardownCommand).",
+      );
+    });
+  });
+
   it("reports invalid imported project env on agent-safe import preview", async () => {
     const portability = companyPortabilityService({} as any);
     secretSvc.normalizeEnvBindingsForPersistence.mockRejectedValueOnce(new Error("Secret must belong to same company"));

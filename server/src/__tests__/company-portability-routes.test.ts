@@ -1096,8 +1096,46 @@ describe.sequential("company portability routes", () => {
     expect(mockCompanyPortabilityService.importBundle).toHaveBeenCalledWith(
       { ...importRequest, pauseAutomations: true },
       null,
-      { mode: "agent_safe", sourceCompanyId: companyId, pauseAutomations: true },
+      { mode: "agent_safe", sourceCompanyId: companyId, pauseAutomations: true, allowHostWorkspaceCommands: false },
     );
+  });
+
+  it.sequential("allows host workspace commands on CEO-safe import routes only for board callers", async () => {
+    const boardActor = {
+      type: "board",
+      userId: "user-1",
+      companyIds: [companyId],
+      source: "session",
+      isInstanceAdmin: false,
+    };
+    const agentActor = {
+      type: "agent",
+      agentId: ceoAgentId,
+      companyId,
+      source: "agent_key",
+      runId: "run-1",
+    };
+    for (const [actor, allowed] of [[agentActor, false], [boardActor, true]] as const) {
+      mockCompanyPortabilityService.importBundle.mockClear();
+      mockCompanyPortabilityService.previewImport.mockClear();
+      mockCompanyPortabilityService.importBundle.mockResolvedValueOnce(createImportResult("created"));
+      const app = await createApp(actor);
+
+      const preview = await request(app).post(`/api/companies/${companyId}/imports/preview`).send(importRequest);
+      expect(preview.status).toBe(200);
+      expect(mockCompanyPortabilityService.previewImport).toHaveBeenCalledWith(
+        importRequest,
+        expect.objectContaining({ mode: "agent_safe", allowHostWorkspaceCommands: allowed }),
+      );
+
+      const apply = await request(app).post(`/api/companies/${companyId}/imports/apply`).send(importRequest);
+      expect(apply.status).toBe(200);
+      expect(mockCompanyPortabilityService.importBundle).toHaveBeenCalledWith(
+        importRequest,
+        allowed ? "user-1" : null,
+        expect.objectContaining({ mode: "agent_safe", allowHostWorkspaceCommands: allowed }),
+      );
+    }
   });
 
   it.sequential("imports a company from a multipart zip upload, unzipping into the same inline bundle", async () => {

@@ -80,6 +80,7 @@ import { agentInstructionsService } from "./agent-instructions.js";
 import { assetService } from "./assets.js";
 import { generateReadme } from "./company-export-readme.js";
 import { renderOrgChartPng, type OrgNode } from "../routes/org-chart-svg.js";
+import { collectAgentAdapterWorkspaceCommandPaths } from "../routes/workspace-command-authz.js";
 import { companySkillService } from "./company-skills.js";
 import { companyService } from "./companies.js";
 import { validateCron } from "./cron.js";
@@ -291,6 +292,39 @@ function collectAgentSafeImportPolicyErrors(
     }
   }
   return errors;
+}
+
+// Host-executed workspace command paths an import would give new agents, from
+// the manifest (top-level and runtime model profiles) and request overrides.
+// Presence of the key is enough, as with the agent PATCH guard.
+function collectImportedAgentWorkspaceCommandPaths(
+  agents: CompanyPortabilityAgentManifestEntry[],
+  adapterOverrides: CompanyPortabilityImport["adapterOverrides"] | undefined,
+) {
+  const paths: string[] = [];
+  for (const agent of agents) {
+    const prefix = `agents.${agent.slug}`;
+    paths.push(...collectAgentAdapterWorkspaceCommandPaths(agent.adapterConfig, `${prefix}.adapterConfig`));
+    const modelProfiles = isPlainRecord(agent.runtimeConfig) ? agent.runtimeConfig.modelProfiles : null;
+    if (isPlainRecord(modelProfiles)) {
+      for (const [profileKey, profile] of Object.entries(modelProfiles)) {
+        if (!isPlainRecord(profile)) continue;
+        paths.push(...collectAgentAdapterWorkspaceCommandPaths(
+          profile.adapterConfig,
+          `${prefix}.runtimeConfig.modelProfiles.${profileKey}.adapterConfig`,
+        ));
+      }
+    }
+    paths.push(...collectAgentAdapterWorkspaceCommandPaths(
+      adapterOverrides?.[agent.slug]?.adapterConfig,
+      `adapterOverrides.${agent.slug}.adapterConfig`,
+    ));
+  }
+  return paths;
+}
+
+function hostWorkspaceCommandImportMessage(paths: string[]) {
+  return `Safe import does not allow creating agents with host-executed workspace commands (${paths.join(", ")}).`;
 }
 
 function classifyPortableFileKind(pathValue: string): CompanyPortabilityExportPreviewResult["fileInventory"][number]["kind"] {
@@ -737,6 +771,7 @@ type ImportPlanInternal = {
   include: CompanyPortabilityInclude;
   collisionStrategy: CompanyPortabilityCollisionStrategy;
   selectedAgents: CompanyPortabilityAgentManifestEntry[];
+  hostWorkspaceCommandPaths: string[];
 };
 
 type ImportMode = "board_full" | "agent_safe";
@@ -745,6 +780,12 @@ type ImportBehaviorOptions = {
   mode?: ImportMode;
   sourceCompanyId?: string | null;
   pauseAutomations?: boolean;
+  /**
+   * Safe imports refuse to create agents carrying host-executed workspace
+   * commands unless the caller sets this, which only board callers should do.
+   * It mirrors the agent hire/PATCH guard; board_full imports ignore it.
+   */
+  allowHostWorkspaceCommands?: boolean;
 };
 
 type AgentLike = {
@@ -4846,6 +4887,16 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       warnings.push("No agents selected for import.");
     }
 
+    const hostWorkspaceCommandPaths = mode === "agent_safe" && options?.allowHostWorkspaceCommands !== true
+      ? collectImportedAgentWorkspaceCommandPaths(
+          selectedAgents,
+          "adapterOverrides" in input ? (input as CompanyPortabilityImport).adapterOverrides : undefined,
+        )
+      : [];
+    if (hostWorkspaceCommandPaths.length > 0) {
+      errors.push(hostWorkspaceCommandImportMessage(hostWorkspaceCommandPaths));
+    }
+
     const availableSkillKeys = new Set(source.manifest.skills.map((skill) => skill.key));
     const availableSkillSlugs = new Map<string, CompanyPortabilitySkillManifestEntry[]>();
     for (const skill of source.manifest.skills) {
@@ -5179,6 +5230,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       include,
       collisionStrategy,
       selectedAgents,
+      hostWorkspaceCommandPaths,
     };
   }
 
@@ -5203,6 +5255,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     assertInlineSourceComplete(input.source);
     const mode = resolveImportMode(options);
     const plan = await buildPreview(input, options);
+    if (plan.hostWorkspaceCommandPaths.length > 0) {
+      throw forbidden(hostWorkspaceCommandImportMessage(plan.hostWorkspaceCommandPaths));
+    }
     if (plan.preview.errors.length > 0) {
       throw unprocessable(`Import preview has errors: ${plan.preview.errors.join("; ")}`);
     }
