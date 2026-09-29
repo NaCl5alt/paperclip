@@ -731,6 +731,21 @@ describe("agent instructions bundle routes", () => {
         expect(mockAgentService.rollbackConfigRevision).not.toHaveBeenCalled();
       });
 
+      it("rejects granted agents rolling back to a revision with model-profile instructions config", async () => {
+        const revision = revisionWith({ ...managedConfig, model: "gpt-5.4" });
+        revision.afterConfig.runtimeConfig = {
+          modelProfiles: {
+            cheap: { adapterConfig: { model: "gpt-5.2", instructionsFilePath: "/tmp/other/AGENTS.md" } },
+          },
+        };
+        mockAgentService.getConfigRevision.mockResolvedValue(revision);
+
+        const res = await requestApp(await createApp(grantedAgentActor()), rollback);
+
+        expect(res.status, JSON.stringify(res.body)).toBe(403);
+        expect(mockAgentService.rollbackConfigRevision).not.toHaveBeenCalled();
+      });
+
       it("lets granted agents roll back revisions that keep the instructions config", async () => {
         mockAgentService.getConfigRevision.mockResolvedValue(revisionWith({ ...managedConfig, model: "gpt-5.2" }));
 
