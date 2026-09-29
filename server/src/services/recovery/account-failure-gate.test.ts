@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   ACCOUNT_FAILURE_GATE_DEFAULT_MAX_FAILURE_AGE_MS,
   AUTH_REQUIRED_ERROR_CODES,
+  HANDOFF_CREDENTIAL_DEATH_ERROR_CODES,
   type AccountRunOutcome,
+  classifyAccountCredentialDeath,
   classifyAccountFailureGate,
   deriveAccountKey,
   errorTextAssertsCredentialFailure,
@@ -456,6 +458,120 @@ describe("classifyAccountFailureGate", () => {
     }
     expect(dispatched).toBe(1);
     expect(suppressed).toBe(N - 1);
+  });
+});
+
+describe("classifyAccountCredentialDeath", () => {
+  const key = "claude:__default__";
+  // The exact string every run of the 2026-09-04..06 default-account outage
+  // carried; those runs were filed under `adapter_failed`, not any
+  // `*_auth_required` code, which is the whole reason this predicate exists.
+  const OUTAGE_ERROR = GENUINE_OAUTH_ERROR;
+
+  // Case 1 (spec): reproduce 2026-09-04..06 — `adapter_failed` + OAuth wording
+  // arms the handoff predicate, while the fleet-wide gate stays null because it
+  // does not read `adapter_failed`. This is the pin that the existing gate was
+  // not widened.
+  it("arms on adapter_failed + credential text, yet the fleet gate stays null", () => {
+    const history = [
+      run({ runId: "d1", errorCode: "adapter_failed", errorText: OUTAGE_ERROR, finishedAt: minutesAgo(30) }),
+      run({ runId: "d2", errorCode: "adapter_failed", errorText: OUTAGE_ERROR, finishedAt: minutesAgo(2) }),
+    ];
+    expect(classifyAccountCredentialDeath(key, history, { now })).toEqual({
+      accountKey: key,
+      errorCode: "adapter_failed",
+      sinceRunId: "d2",
+      sinceFinishedAt: minutesAgo(2),
+    });
+    // Behaviour lock: the fleet-wide gate must NOT arm on the same history, or
+    // widening it would freeze dispatch for every agent on the account.
+    expect(classifyAccountFailureGate(key, history, { now })).toBeNull();
+  });
+
+  it("also arms on the auth-required codes the fleet gate reads (superset)", () => {
+    for (const errorCode of AUTH_REQUIRED_ERROR_CODES) {
+      expect(
+        classifyAccountCredentialDeath(key, [run({ runId: "r", errorCode })], { now })?.errorCode,
+      ).toBe(errorCode);
+    }
+    // adapter_failed is the added code; make the widening explicit.
+    expect(HANDOFF_CREDENTIAL_DEATH_ERROR_CODES.has("adapter_failed")).toBe(true);
+    for (const errorCode of AUTH_REQUIRED_ERROR_CODES) {
+      expect(HANDOFF_CREDENTIAL_DEATH_ERROR_CODES.has(errorCode)).toBe(true);
+    }
+  });
+
+  // Case 2 (spec): text corroboration is mandatory — an `adapter_failed` whose
+  // own error text does not name the credential is fail-open. `adapter_failed`
+  // is a catch-all, so without this the predicate would arm on every 500.
+  it.each([
+    ["a plain adapter/API error", "Claude run failed: subtype=success: API Error: 500 Internal Server Error"],
+    ["a session-limit rejection", "Claude run failed: subtype=success: You've hit your session limit · resets 6pm"],
+    ["an ordinary completion report", "Claude run failed: subtype=success: Heartbeat complete on [VANA-1045]. What changed: ..."],
+  ])("does not arm on adapter_failed with %s (fail-open)", (_label, errorText) => {
+    expect(
+      classifyAccountCredentialDeath(
+        key,
+        [run({ runId: "n", errorCode: "adapter_failed", errorText, finishedAt: minutesAgo(2) })],
+        { now },
+      ),
+    ).toBeNull();
+  });
+
+  it("does not arm on an agent narrative that merely quotes a login prompt deep in the body", () => {
+    const narrative =
+      "Claude run failed: subtype=success: " + "x".repeat(500) + " Not logged in · Please run /login";
+    expect(
+      classifyAccountCredentialDeath(
+        key,
+        [run({ runId: "narr", errorCode: "adapter_failed", errorText: narrative, finishedAt: minutesAgo(2) })],
+        { now },
+      ),
+    ).toBeNull();
+  });
+
+  // Case 3 (spec): a later success on the same account releases the predicate.
+  it("releases once a newer successful run is observed on the account", () => {
+    const gate = classifyAccountCredentialDeath(
+      key,
+      [
+        run({ runId: "dead", errorCode: "adapter_failed", errorText: OUTAGE_ERROR, finishedAt: minutesAgo(20) }),
+        run({ runId: "ok", status: "succeeded", errorCode: null, errorText: null, finishedAt: minutesAgo(1) }),
+      ],
+      { now },
+    );
+    expect(gate).toBeNull();
+  });
+
+  // Case 4 (spec): a credential death older than the 6h re-probe window releases,
+  // so a probe handoff is allowed through to re-test.
+  it("stops arming once the credential death is older than the re-probe window", () => {
+    const stale = new Date(now.getTime() - ACCOUNT_FAILURE_GATE_DEFAULT_MAX_FAILURE_AGE_MS - 60_000);
+    expect(
+      classifyAccountCredentialDeath(
+        key,
+        [run({ runId: "old", errorCode: "adapter_failed", errorText: OUTAGE_ERROR, finishedAt: stale })],
+        { now },
+      ),
+    ).toBeNull();
+  });
+
+  it("does not arm on an empty history (fail-open)", () => {
+    expect(classifyAccountCredentialDeath(key, [], { now })).toBeNull();
+  });
+
+  it("skips the cancellation the auth handoff emits rather than releasing on it", () => {
+    // Same load-bearing distinction as the fleet gate: an `issue_assignee_changed`
+    // cancellation that lands after the death must not be read as recovery.
+    const gate = classifyAccountCredentialDeath(
+      key,
+      [
+        run({ runId: "dead", errorCode: "adapter_failed", errorText: OUTAGE_ERROR, finishedAt: minutesAgo(5) }),
+        run({ runId: "cancel", status: "cancelled", errorCode: "issue_assignee_changed", finishedAt: minutesAgo(1) }),
+      ],
+      { now },
+    );
+    expect(gate?.sinceRunId).toBe("dead");
   });
 });
 

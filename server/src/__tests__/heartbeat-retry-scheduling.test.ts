@@ -51,6 +51,13 @@ const PROVIDER_QUOTA_TEST_ADAPTER = "provider_quota_test";
 // own account, pointed at an API URL whose embedded Postgres is torn down
 // before the process can even read its issue.
 const RECOVERY_FALLBACK_TEST_ADAPTER = "recovery_fallback_test";
+// A stub adapter whose *type* begins with "claude" so `deriveAccountKey` treats
+// it as a credential-gated claude account (keyed by CLAUDE_CONFIG_DIR), while
+// its `execute` is a harmless no-op like the fallback stub above — the executor
+// keys on the exact type string, so this never spawns a real `claude` CLI. Used
+// by the VANA-4492 destination-health tests, which need the fallback account to
+// resolve to a real account key.
+const CLAUDE_FALLBACK_TEST_ADAPTER = "claude_recovery_fallback_test";
 
 if (!embeddedPostgresSupport.supported) {
   console.warn(
@@ -119,6 +126,21 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
         testedAt: new Date().toISOString(),
       }),
     });
+    registerServerAdapter({
+      type: CLAUDE_FALLBACK_TEST_ADAPTER,
+      execute: async () => ({
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        resultJson: {},
+      }),
+      testEnvironment: async () => ({
+        adapterType: CLAUDE_FALLBACK_TEST_ADAPTER,
+        status: "pass",
+        checks: [],
+        testedAt: new Date().toISOString(),
+      }),
+    });
   }, 20_000);
 
   afterEach(async () => {
@@ -135,6 +157,7 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
   afterAll(async () => {
     unregisterServerAdapter(PROVIDER_QUOTA_TEST_ADAPTER);
     unregisterServerAdapter(RECOVERY_FALLBACK_TEST_ADAPTER);
+    unregisterServerAdapter(CLAUDE_FALLBACK_TEST_ADAPTER);
     await tempDb?.cleanup();
   });
 
@@ -2352,6 +2375,12 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
     accountQuotaExhausted?: boolean;
     errorCode?: string;
     issueStatus?: "todo" | "in_progress" | "in_review" | "blocked" | "backlog" | "done" | "cancelled";
+    // VANA-4492 destination-health tests: point the fallback agent at a
+    // credential-gated (claude-prefixed) stub account so `deriveAccountKey`
+    // resolves, and optionally pause it to exercise the invokability gate.
+    fallbackAdapterType?: string;
+    fallbackAdapterConfig?: Record<string, unknown>;
+    fallbackStatus?: "active" | "paused";
   }) {
     const errorCode = input.errorCode ?? "claude_transient_upstream";
     const isAuthRequired = errorCode === "claude_auth_required";
@@ -2400,9 +2429,9 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       companyId: input.companyId,
       name: "RecoveryFallback",
       role: "engineer",
-      status: "active",
-      adapterType: RECOVERY_FALLBACK_TEST_ADAPTER,
-      adapterConfig: {},
+      status: input.fallbackStatus ?? "active",
+      adapterType: input.fallbackAdapterType ?? RECOVERY_FALLBACK_TEST_ADAPTER,
+      adapterConfig: input.fallbackAdapterConfig ?? {},
       runtimeConfig: {
         heartbeat: {
           wakeOnDemand: true,
@@ -2631,6 +2660,169 @@ describeEmbeddedPostgres("heartbeat bounded retry scheduling", () => {
       expect(issue?.assigneeAgentId).toBe(agentId);
     },
   );
+
+  // VANA-4492 (from VANA-4490): the fallback account is currently dead on its
+  // credential. Skip the handoff *before* reassignment, so the issue is not
+  // stranded on a dead assignee whose wake the account-failure gate would then
+  // suppress. Reproduces the 2026-09-04..06 shape: the fallback account's own
+  // recent terminal runs are `adapter_failed` with OAuth wording (not any
+  // `*_auth_required` code), which only the handoff predicate can see.
+  //
+  // The destination-health query keys on real wall-clock time (Date.now()), not
+  // the fixture's `now`, so the seeded death runs use a real-time finishedAt.
+  it("skips the handoff when the fallback account is credential-dead, without reassigning (VANA-4492)", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    const issueId = randomUUID();
+    const now = new Date("2026-04-21T09:00:00.000Z");
+    const fallbackDir = "/test/.claude_fallback_dead";
+    const { fallbackAgentId } = await seedRecoveryFallbackFixture({
+      companyId,
+      agentId,
+      runId,
+      issueId,
+      now,
+      scheduledRetryAttempt: BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS.length,
+      fallbackAdapterType: CLAUDE_FALLBACK_TEST_ADAPTER,
+      fallbackAdapterConfig: { env: { CLAUDE_CONFIG_DIR: fallbackDir } },
+    });
+
+    const deadFinishedAt = new Date(Date.now() - 60_000);
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId,
+      agentId: fallbackAgentId,
+      invocationSource: "assignment",
+      status: "failed",
+      errorCode: "adapter_failed",
+      error:
+        "Claude run failed: subtype=success: Failed to authenticate: OAuth session expired and could not be refreshed",
+      finishedAt: deadFinishedAt,
+      contextSnapshot: { issueId: randomUUID(), wakeReason: "issue_assigned" },
+      createdAt: deadFinishedAt,
+      updatedAt: deadFinishedAt,
+    });
+
+    const exhausted = await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0.5 });
+
+    expect(exhausted.outcome).toBe("retry_exhausted");
+    if (exhausted.outcome !== "retry_exhausted") return;
+    expect(exhausted.recoveryFallback).toEqual({
+      outcome: "skipped",
+      reason: "fallback_account_unhealthy",
+    });
+
+    // D3: skip precedes reassignment — the issue stays with its original assignee.
+    const issue = await db
+      .select({ assigneeAgentId: issues.assigneeAgentId })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0] ?? null);
+    expect(issue?.assigneeAgentId).toBe(agentId);
+
+    // And no wake was queued onto the dead fallback account.
+    const wakeups = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, fallbackAgentId));
+    expect(wakeups).toHaveLength(0);
+  });
+
+  // VANA-4492: a credential-gated fallback account that is *healthy* (its latest
+  // informative run succeeded) must still hand off — the predicate does not
+  // over-fire on accounts that merely have run history.
+  it("hands off when the fallback is a credential-gated account that is currently healthy (VANA-4492)", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    const issueId = randomUUID();
+    const now = new Date("2026-04-21T09:00:00.000Z");
+    const fallbackDir = "/test/.claude_fallback_ok";
+    const { fallbackAgentId } = await seedRecoveryFallbackFixture({
+      companyId,
+      agentId,
+      runId,
+      issueId,
+      now,
+      scheduledRetryAttempt: BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS.length,
+      fallbackAdapterType: CLAUDE_FALLBACK_TEST_ADAPTER,
+      fallbackAdapterConfig: { env: { CLAUDE_CONFIG_DIR: fallbackDir } },
+    });
+
+    const okFinishedAt = new Date(Date.now() - 60_000);
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId,
+      agentId: fallbackAgentId,
+      invocationSource: "assignment",
+      status: "succeeded",
+      errorCode: null,
+      error: null,
+      finishedAt: okFinishedAt,
+      contextSnapshot: { issueId: randomUUID(), wakeReason: "issue_assigned" },
+      createdAt: okFinishedAt,
+      updatedAt: okFinishedAt,
+    });
+
+    const exhausted = await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0.5 });
+
+    expect(exhausted.outcome).toBe("retry_exhausted");
+    if (exhausted.outcome !== "retry_exhausted") return;
+    expect(exhausted.recoveryFallback).toEqual({
+      outcome: "failed_over",
+      fallbackAgentId,
+      issueId,
+    });
+
+    const issue = await db
+      .select({ assigneeAgentId: issues.assigneeAgentId })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0] ?? null);
+    expect(issue?.assigneeAgentId).toBe(fallbackAgentId);
+  });
+
+  // VANA-4492: the destination-health check sits *after* the invokability gate,
+  // so a paused fallback still reports the pre-existing reason (no reordering).
+  it("reports fallback_agent_not_invokable for a paused fallback, before consulting account health (VANA-4492)", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const runId = randomUUID();
+    const issueId = randomUUID();
+    const now = new Date("2026-04-21T09:00:00.000Z");
+    await seedRecoveryFallbackFixture({
+      companyId,
+      agentId,
+      runId,
+      issueId,
+      now,
+      scheduledRetryAttempt: BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS.length,
+      fallbackStatus: "paused",
+    });
+
+    const exhausted = await heartbeat.scheduleBoundedRetry(runId, { now, random: () => 0.5 });
+
+    expect(exhausted.outcome).toBe("retry_exhausted");
+    if (exhausted.outcome !== "retry_exhausted") return;
+    expect(exhausted.recoveryFallback).toEqual({
+      outcome: "skipped",
+      reason: "fallback_agent_not_invokable",
+    });
+
+    const issue = await db
+      .select({ assigneeAgentId: issues.assigneeAgentId })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0] ?? null);
+    expect(issue?.assigneeAgentId).toBe(agentId);
+  });
+
+  // Case 8 (accountKey un-derivable → fail-open → failed_over) is already
+  // covered by every test above that uses RECOVERY_FALLBACK_TEST_ADAPTER: that
+  // adapter type is not credential-gated, so deriveAccountKey returns null and
+  // getActiveAccountCredentialDeath fails open. The healthy-account test above
+  // additionally covers the derivable-but-healthy path.
 
   // VANA-4491 (A1): a run woken by the stranded-issue recovery subsystem that
   // itself dies with a transient-upstream error must NOT start a new failover.

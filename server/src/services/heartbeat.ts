@@ -251,6 +251,8 @@ import {
   ACCOUNT_GATE_CREDENTIAL_ERROR_TEXT_MAX_CHARS,
   ACCOUNT_GATE_CREDENTIAL_ERROR_TEXT_PATTERN_SOURCE,
   ACCOUNT_GATE_INFORMATIVE_ERROR_CODES,
+  HANDOFF_CREDENTIAL_DEATH_INFORMATIVE_ERROR_CODES,
+  classifyAccountCredentialDeath,
   classifyAccountFailureGate,
   deriveAccountKey,
 } from "./recovery/index.js";
@@ -11626,6 +11628,28 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     });
     if (budgetBlock) return skipWithEvent("fallback_agent_budget_blocked", { issueId });
 
+    // VANA-4492 (from VANA-4490): never hand an issue to an account that is
+    // currently dead on its credential. This must run *before* the reassignment
+    // below, not after: once assigneeAgentId is rewritten to the fallback, the
+    // wake we enqueue is itself suppressed by the account-failure gate in
+    // enqueueWakeup, so the issue would be stranded on a dead assignee with no
+    // wake — while still having consumed one hop of the VANA-4491 budget. A
+    // false positive here only skips this handoff (the issue stays with its
+    // current assignee and keeps retrying / recovering on its own account), so
+    // skipping is strictly the safe direction. Fail-open lives inside the getter.
+    const destCredentialDeath = await getActiveAccountCredentialDeath(fallbackAgent);
+    if (destCredentialDeath) {
+      return skipWithEvent("fallback_account_unhealthy", {
+        issueId,
+        accountKey: destCredentialDeath.accountKey,
+        errorCode: destCredentialDeath.errorCode,
+        sinceRunId: destCredentialDeath.sinceRunId,
+        sinceFinishedAt: destCredentialDeath.sinceFinishedAt
+          ? destCredentialDeath.sinceFinishedAt.toISOString()
+          : null,
+      });
+    }
+
     try {
       await issuesSvc.update(issueId, {
         assigneeAgentId: fallbackAgent.id,
@@ -18677,6 +18701,87 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         .limit(5);
 
       return classifyAccountFailureGate(accountKey, recentRuns);
+    } catch {
+      return null;
+    }
+  }
+
+  // VANA-4492 (from VANA-4490): is the account a recovery-fallback handoff would
+  // land on currently dead on its credential? A near-twin of
+  // getActiveAccountFailureGate — same account-key derivation, same shared
+  // company cohort, same 6h re-probe window, same SQL text corroboration, same
+  // fail-open try/catch — differing only in the error-code set it reads
+  // (HANDOFF_CREDENTIAL_DEATH_INFORMATIVE_ERROR_CODES adds `adapter_failed`,
+  // because the 2026-09-04..06 outage that motivates this was filed entirely
+  // under that catch-all code, invisible to the fleet gate's `*_auth_required`
+  // set). Used *before* reassignment in the failover path so an issue is never
+  // handed to a dead account; a false positive costs one skipped handoff (the
+  // issue stays with its current assignee), which is the safe direction.
+  async function getActiveAccountCredentialDeath(
+    agent: typeof agents.$inferSelect,
+  ): Promise<AccountFailureGate | null> {
+    try {
+      const accountKey = deriveAccountKey(
+        agent.adapterType,
+        parseObject(agent.adapterConfig).env,
+      );
+      if (!accountKey) return null;
+
+      const companyAgents = await db
+        .select({
+          id: agents.id,
+          adapterType: agents.adapterType,
+          adapterConfig: agents.adapterConfig,
+        })
+        .from(agents)
+        .where(eq(agents.companyId, agent.companyId));
+      const accountAgentIds = companyAgents
+        .filter(
+          (candidate) =>
+            deriveAccountKey(
+              candidate.adapterType,
+              parseObject(candidate.adapterConfig).env,
+            ) === accountKey,
+        )
+        .map((candidate) => candidate.id);
+      if (accountAgentIds.length === 0) return null;
+
+      const windowStart = new Date(
+        Date.now() - ACCOUNT_FAILURE_GATE_DEFAULT_MAX_FAILURE_AGE_MS,
+      );
+      const recentRuns = await db
+        .select({
+          runId: heartbeatRuns.id,
+          status: heartbeatRuns.status,
+          errorCode: heartbeatRuns.errorCode,
+          errorText: heartbeatRuns.error,
+          finishedAt: heartbeatRuns.finishedAt,
+        })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, agent.companyId),
+            inArray(heartbeatRuns.agentId, accountAgentIds),
+            gte(heartbeatRuns.finishedAt, windowStart),
+            or(
+              eq(heartbeatRuns.status, "succeeded"),
+              and(
+                // Wider code set than the fleet gate (adds `adapter_failed`), but
+                // the same mandatory text corroboration — `adapter_failed` is a
+                // catch-all, so without the text bound it would arm on every
+                // unrelated adapter error.
+                inArray(heartbeatRuns.errorCode, [
+                  ...HANDOFF_CREDENTIAL_DEATH_INFORMATIVE_ERROR_CODES,
+                ]),
+                sql`left(coalesce(${heartbeatRuns.error}, ''), ${ACCOUNT_GATE_CREDENTIAL_ERROR_TEXT_MAX_CHARS}) ~* ${ACCOUNT_GATE_CREDENTIAL_ERROR_TEXT_PATTERN_SOURCE}`,
+              ),
+            ),
+          ),
+        )
+        .orderBy(desc(heartbeatRuns.finishedAt))
+        .limit(5);
+
+      return classifyAccountCredentialDeath(accountKey, recentRuns);
     } catch {
       return null;
     }

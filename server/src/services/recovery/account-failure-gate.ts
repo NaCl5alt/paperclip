@@ -212,19 +212,27 @@ export function errorTextAssertsCredentialFailure(
 // old rule flipped the gate 601 times and left it OFF for 19.6% of the window;
 // of its 301 releases, 295 were `issue_assignee_changed` cancellations, 5 were
 // unrelated failures, and exactly 1 was a real success.
-function isInformativeAboutCredential(run: AccountRunOutcome): boolean {
+// Parametrised over the set of failure codes that count as a credential
+// failure, so the fleet-wide gate and the handoff-destination predicate
+// (VANA-4492) can share one implementation while reading different code sets.
+// Copy-pasting the two would let a fix land on one and rot on the other.
+function isInformativeAboutCredentialForCodes(
+  run: AccountRunOutcome,
+  credentialErrorCodes: ReadonlySet<string>,
+): boolean {
   if (run.status === "succeeded") return true;
   const errorCode = typeof run.errorCode === "string" ? run.errorCode.trim() : "";
-  if (!AUTH_REQUIRED_ERROR_CODES.has(errorCode)) return false;
-  // An `*_auth_required` code whose own error text says nothing about the
+  if (!credentialErrorCodes.has(errorCode)) return false;
+  // A credential-code failure whose own error text says nothing about the
   // credential is a misclassification, not evidence. It is *skipped*, not read
   // as recovery: a session-limit rejection is no more proof the credential works
-  // than proof it is broken.
+  // than proof it is broken. Text corroboration is what keeps `adapter_failed`
+  // (a catch-all code) from arming the handoff predicate on every 500.
   return errorTextAssertsCredentialFailure(run.errorText);
 }
 
 // The subset of run shapes the gate is willing to read, as a SQL-side predicate
-// can express it. Kept next to `isInformativeAboutCredential` so the database
+// can express it. Kept next to `isInformativeAboutCredentialForCodes` so the database
 // pre-filter in heartbeat.ts and this in-memory filter stay in step: the caller
 // narrows the fetch to these rows *and* to the credential-text predicate above,
 // and this module re-applies both rules so a caller that fetches everything
@@ -254,9 +262,15 @@ export const ACCOUNT_GATE_INFORMATIVE_ERROR_CODES: readonly string[] = [
 // Skipping rather than releasing cannot strand the fleet: the re-probe window
 // still bounds total suppression at `maxFailureAgeMs` measured from the auth
 // failure itself, regardless of how many uninformative runs pile up after it.
-export function classifyAccountFailureGate(
+// Shared core for both credential predicates. `credentialErrorCodes` is the
+// only axis that varies between the fleet-wide gate and the handoff-destination
+// predicate; every other rule (informative-run filtering, "latest informative
+// outcome governs", mandatory text corroboration, the re-probe window, and
+// fail-open on ambiguity) is identical and lives here exactly once.
+function classifyCredentialFailure(
   accountKey: string,
   recentTerminalRuns: readonly AccountRunOutcome[],
+  credentialErrorCodes: ReadonlySet<string>,
   opts: { now?: Date; maxFailureAgeMs?: number } = {},
 ): AccountFailureGate | null {
   const now = opts.now ?? new Date();
@@ -266,7 +280,7 @@ export function classifyAccountFailureGate(
     .filter((run): run is AccountRunOutcome & { finishedAt: Date } =>
       run.finishedAt instanceof Date && !Number.isNaN(run.finishedAt.getTime())
     )
-    .filter(isInformativeAboutCredential)
+    .filter((run) => isInformativeAboutCredentialForCodes(run, credentialErrorCodes))
     .sort((a, b) => b.finishedAt.getTime() - a.finishedAt.getTime());
 
   const latest = terminal[0];
@@ -274,9 +288,9 @@ export function classifyAccountFailureGate(
   if (latest.status === "succeeded") return null;
 
   const errorCode = typeof latest.errorCode === "string" ? latest.errorCode.trim() : "";
-  // Unreachable given the filter above; kept so the gate still fails open if the
-  // informative-run predicate is ever widened without revisiting this branch.
-  if (!AUTH_REQUIRED_ERROR_CODES.has(errorCode)) return null;
+  // Unreachable given the filter above; kept so the predicate still fails open if
+  // the informative-run filter is ever widened without revisiting this branch.
+  if (!credentialErrorCodes.has(errorCode)) return null;
   if (!errorTextAssertsCredentialFailure(latest.errorText)) return null;
 
   const ageMs = now.getTime() - latest.finishedAt.getTime();
@@ -290,4 +304,83 @@ export function classifyAccountFailureGate(
   };
 }
 
+export function classifyAccountFailureGate(
+  accountKey: string,
+  recentTerminalRuns: readonly AccountRunOutcome[],
+  opts: { now?: Date; maxFailureAgeMs?: number } = {},
+): AccountFailureGate | null {
+  return classifyCredentialFailure(
+    accountKey,
+    recentTerminalRuns,
+    AUTH_REQUIRED_ERROR_CODES,
+    opts,
+  );
+}
+
 export const ACCOUNT_FAILURE_GATE_DEFAULT_MAX_FAILURE_AGE_MS = DEFAULT_MAX_FAILURE_AGE_MS;
+
+// ---------------------------------------------------------------------------
+// Handoff-destination credential-death predicate (VANA-4492, from VANA-4490).
+//
+// A *separate* export from the fleet-wide gate above, deliberately reusing the
+// same core (`classifyCredentialFailure`) but a wider code set. The two answer
+// superficially similar questions with opposite error budgets, which is why the
+// code set — and only the code set — differs:
+//
+//   * The wake-side gate (`classifyAccountFailureGate`) suppresses dispatch for
+//     every agent sharing an account. A false "gated" there manufactures a
+//     fleet-wide outage across ~25 agents, so it must stay narrow: only the
+//     `*_auth_required` codes arm it. Widening it to `adapter_failed` (a
+//     catch-all) would trade one skipped handoff for a fleet dispatch freeze.
+//   * This predicate only ever answers "may this issue be handed *off* to that
+//     account?". A false positive here costs exactly one skipped handoff; the
+//     issue stays with its current assignee and keeps retrying on the account it
+//     is already on — the safe side. So it can afford to also read
+//     `adapter_failed`.
+//
+// Measured motivation (VANA-4490): during the 2026-09-04..06 default-account
+// OAuth outage the transient-upstream handoff relayed issues onto
+// `nsmc-claude-fallback`, which sits on that same dead `claude:__default__`
+// account, and every one of those runs failed. The fleet-wide gate could not
+// have caught it even if consulted: those failures were stored as
+// `adapter_failed`, not `*_auth_required`, so its code set discards every one.
+// That is the direct reason this predicate adds `adapter_failed`.
+//
+// Text corroboration stays mandatory (`errorTextAssertsCredentialFailure`).
+// `adapter_failed` is a catch-all, so without the text check it would arm on
+// every unrelated adapter error (a 500, a session limit, an agent completion
+// report). Replayed over 90 days (VANA-4495 measured root), `adapter_failed` +
+// credential text produced zero false positives outside the real outages, and
+// the behaviour-change set (49/490 handoffs) fell entirely inside the two real
+// credential outages (2026-08-23 and 2026-09-04..06).
+export const HANDOFF_CREDENTIAL_DEATH_ERROR_CODES: ReadonlySet<string> = new Set<string>([
+  ...AUTH_REQUIRED_ERROR_CODES,
+  "adapter_failed",
+]);
+
+// SQL-side companion to `ACCOUNT_GATE_INFORMATIVE_ERROR_CODES`: the failure
+// codes the handoff predicate is willing to read, for the `inArray` pre-filter
+// in heartbeat.ts. The in-memory `classifyAccountCredentialDeath` re-applies the
+// full rule set, so a caller that over-fetches still behaves identically.
+export const HANDOFF_CREDENTIAL_DEATH_INFORMATIVE_ERROR_CODES: readonly string[] = [
+  ...HANDOFF_CREDENTIAL_DEATH_ERROR_CODES,
+];
+
+// Is the account a handoff would land on currently dead on its credential?
+// Same structure, window, "latest informative outcome governs" rule, and
+// fail-open behaviour as `classifyAccountFailureGate`; only the code set is
+// wider. Returns the arming gate, or null when the destination is usable or the
+// evidence is ambiguous (empty/short/mixed/stale window, unknown account, a
+// failure whose text does not name the credential, or a later success).
+export function classifyAccountCredentialDeath(
+  accountKey: string,
+  recentTerminalRuns: readonly AccountRunOutcome[],
+  opts: { now?: Date; maxFailureAgeMs?: number } = {},
+): AccountFailureGate | null {
+  return classifyCredentialFailure(
+    accountKey,
+    recentTerminalRuns,
+    HANDOFF_CREDENTIAL_DEATH_ERROR_CODES,
+    opts,
+  );
+}
