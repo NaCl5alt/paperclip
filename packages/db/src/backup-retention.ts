@@ -11,19 +11,34 @@ export type BackupRetentionTiers = {
    * backup inside `dailyDays` is kept.
    */
   hourlyHours?: number;
+  /**
+   * Tiered mode only: keep every pre-deploy dump newer than this many days,
+   * outside the day/week/month buckets. Defaults to 7. Older pre-deploy dumps
+   * rejoin the normal weekly/monthly tiers (kept only if they are the newest
+   * backup of their week/month), so the exemption cannot grow without bound.
+   */
+  predeployDays?: number;
   dailyDays: number;
   weeklyWeeks: number;
   monthlyMonths: number;
 };
 
-export type BackupPruneEntry = { name: string; mtimeMs: number };
+export type BackupPruneEntry = {
+  name: string;
+  mtimeMs: number;
+  /** Byte size, when known. A 0-byte file is never a restore point. */
+  sizeBytes?: number;
+  /** A dump taken right before a deploy (`<prefix>-predeploy-*`). */
+  predeploy?: boolean;
+};
 
-export type BackupPruneTier = "hourly" | "daily" | "weekly" | "monthly" | "expired";
+export type BackupPruneTier = "hourly" | "predeploy" | "daily" | "weekly" | "monthly" | "invalid" | "expired";
 
 export type BackupPruneDecision = BackupPruneEntry & { keep: boolean; tier: BackupPruneTier };
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+export const DEFAULT_PREDEPLOY_RETENTION_DAYS = 7;
 
 /**
  * ISO week key for grouping backups by calendar week (ISO 8601).
@@ -62,6 +77,10 @@ export function normalizeHourlyHours(value: unknown): number | undefined {
  * - Daily tier: with the hourly tier set, keep the NEWEST backup per local
  *   calendar day for `dailyDays` days; without it, keep ALL backups from the
  *   last `dailyDays` days (legacy)
+ * - Pre-deploy tier (hourly tier set): keep ALL `predeploy` dumps from the last
+ *   `predeployDays` days (default 7); they do not use up a daily bucket
+ * - Invalid (hourly tier set): a 0-byte file outside the hourly window is
+ *   deleted and never counts as a day/week/month restore point
  * - Weekly tier: keep the NEWEST backup per calendar week for `weeklyWeeks` weeks
  * - Monthly tier: keep the NEWEST backup per calendar month for `monthlyMonths` months
  * - Everything else is deleted
@@ -75,6 +94,12 @@ export function planBackupPrune(
 ): BackupPruneDecision[] {
   const hourlyHours = normalizeHourlyHours(retention.hourlyHours);
   const hourlyCutoff = hourlyHours === undefined ? undefined : nowMs - hourlyHours * HOUR_MS;
+  const tiered = hourlyCutoff !== undefined;
+  const predeployDays =
+    typeof retention.predeployDays === "number" && Number.isFinite(retention.predeployDays) && retention.predeployDays >= 0
+      ? retention.predeployDays
+      : DEFAULT_PREDEPLOY_RETENTION_DAYS;
+  const predeployCutoff = nowMs - predeployDays * DAY_MS;
   const dailyCutoff = nowMs - Math.max(1, retention.dailyDays) * DAY_MS;
   const weeklyCutoff = nowMs - Math.max(1, retention.weeklyWeeks) * 7 * DAY_MS;
   const monthlyCutoff = monthlyRetentionCutoff(nowMs, retention.monthlyMonths);
@@ -96,6 +121,18 @@ export function planBackupPrune(
   for (const entry of sorted) {
     if (hourlyCutoff !== undefined && entry.mtimeMs >= hourlyCutoff) {
       decisions.push({ ...entry, keep: true, tier: "hourly" });
+      continue;
+    }
+
+    // Tiered mode only; the legacy path is kept byte-for-byte identical.
+    if (tiered && entry.predeploy && entry.mtimeMs >= predeployCutoff) {
+      decisions.push({ ...entry, keep: true, tier: "predeploy" });
+      continue;
+    }
+    // An empty file must not win a day/week/month bucket and displace a real
+    // restore point. Inside the hourly window it is left alone above.
+    if (tiered && entry.sizeBytes === 0) {
+      decisions.push({ ...entry, keep: false, tier: "invalid" });
       continue;
     }
 

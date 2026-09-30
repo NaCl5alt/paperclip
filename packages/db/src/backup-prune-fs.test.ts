@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -65,4 +65,29 @@ describe("pruneOldBackups (filesystem)", () => {
   it("is a no-op on a missing directory", () => {
     expect(pruneOldBackups(join(tmpdir(), "paperclip-prune-missing-xyz"), { hourlyHours: 48, dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 }, "paperclip")).toBe(0);
   });
+
+  it("keeps pre-deploy dumps for 7 days, deletes empty files, and skips entries that vanish or are not files", () => {
+    const dir = makeDir();
+    const now = Date.now();
+    seed(dir, now);
+    touch(dir, "paperclip-predeploy-abc-1.sql.gz", now - 3 * DAY - 30 * 60 * 1000);
+    touch(dir, "paperclip-predeploy-abc-2.sql.gz", now - 8 * DAY);
+    // Empty file placed as the NEWEST backup of a local day inside the daily
+    // window, so without the size rule it would win that day's bucket.
+    const d4 = new Date(now - 4 * DAY);
+    const endOfDay4 = new Date(d4.getFullYear(), d4.getMonth(), d4.getDate(), 23, 59, 59).getTime();
+    writeFileSync(join(dir, "paperclip-empty.sql.gz"), "");
+    utimesSync(join(dir, "paperclip-empty.sql.gz"), endOfDay4 / 1000, endOfDay4 / 1000);
+    symlinkSync(join(dir, "does-not-exist"), join(dir, "paperclip-dangling.sql.gz"));
+    // Old enough to be pruned if it were treated as a backup file.
+    mkdirSync(join(dir, "paperclip-dir.sql.gz"));
+    utimesSync(join(dir, "paperclip-dir.sql.gz"), (now - 100 * DAY) / 1000, (now - 100 * DAY) / 1000);
+    expect(() => pruneOldBackups(dir, { hourlyHours: 48, dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 }, "paperclip")).not.toThrow();
+    const left = readdirSync(dir);
+    expect(left).toContain("paperclip-predeploy-abc-1.sql.gz");
+    expect(left).not.toContain("paperclip-empty.sql.gz");
+    expect(left).toContain("paperclip-dangling.sql.gz");
+    expect(left).toContain("paperclip-dir.sql.gz");
+  });
 });
+

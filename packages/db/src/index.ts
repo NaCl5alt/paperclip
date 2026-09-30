@@ -34,6 +34,7 @@ export {
 export {
   planBackupPrune,
   normalizeHourlyHours,
+  DEFAULT_PREDEPLOY_RETENTION_DAYS,
   type BackupPruneDecision,
   type BackupPruneEntry,
   type BackupPruneTier,

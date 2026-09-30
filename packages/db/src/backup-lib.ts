@@ -108,8 +108,17 @@ export function pruneOldBackups(backupDir: string, retention: BackupRetentionPol
     if (!name.startsWith(`${filenamePrefix}-`)) continue;
     if (!name.endsWith(".sql") && !name.endsWith(".sql.gz")) continue;
     const fullPath = resolve(backupDir, name);
-    const stat = statSync(fullPath);
-    entries.push({ name, fullPath, mtimeMs: stat.mtimeMs });
+    // A file removed between readdir and stat is simply gone; it must not
+    // abort pruning of the rest.
+    const stat = statSync(fullPath, { throwIfNoEntry: false });
+    if (!stat || !stat.isFile()) continue;
+    entries.push({
+      name,
+      fullPath,
+      mtimeMs: stat.mtimeMs,
+      sizeBytes: stat.size,
+      predeploy: name.startsWith(`${filenamePrefix}-predeploy-`),
+    });
   }
 
   const pathByName = new Map(entries.map((entry) => [entry.name, entry.fullPath]));
