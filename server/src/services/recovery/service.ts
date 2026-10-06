@@ -29,7 +29,15 @@ import {
   issueThreadInteractions,
   issues,
 } from "@paperclipai/db";
-import { AUTH_REQUIRED_ERROR_CODES } from "./account-failure-gate.js";
+import {
+  ACCOUNT_FAILURE_GATE_DEFAULT_MAX_FAILURE_AGE_MS,
+  ACCOUNT_GATE_CREDENTIAL_ERROR_TEXT_MAX_CHARS,
+  ACCOUNT_GATE_CREDENTIAL_ERROR_TEXT_PATTERN_SOURCE,
+  ACCOUNT_GATE_INFORMATIVE_ERROR_CODES,
+  AUTH_REQUIRED_ERROR_CODES,
+  classifyAccountFailureGate,
+  deriveAccountKey,
+} from "./account-failure-gate.js";
 import { SHARED_WORKSPACE_ISOLATION_FAILURE_CODE } from "../shared-workspace-writer.js";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { runningProcesses } from "../../adapters/index.js";
@@ -132,6 +140,32 @@ const PENDING_APPROVAL_STATUSES = ["pending", "revision_requested"] as const;
 const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON = "execution_review_participant_recovery";
 const STRANDED_BOARD_ESCALATION_POLICY = "board_escalation_no_takeover_v1";
 const DISPOSITION_REPAIR_IDEMPOTENCY_INDEX = "agent_wakeup_requests_disposition_repair_idempotency_uq";
+
+// VANA-4706 / Path 1 (board decision on VANA-4893, 2026-10-06). When a recovery
+// fallback handoff (`failoverTransientUpstreamRunToRecoveryFallback`) permanently
+// moved an issue to the configured fallback agent and the *original* seat has
+// since demonstrably recovered, the reconciler surfaces a single board-owned
+// recovery action ("the original owner's seat is back — return?") so a human can
+// decide. The mechanism never rewrites `assigneeAgentId` and never changes the
+// source issue status (Option B / VANA-4519: no automatic round-trip). The
+// return itself is a human operation.
+const RECOVERY_FALLBACK_RETURN_SIGNAL_KIND = "recovery_fallback_return_available";
+const RECOVERY_FALLBACK_RETURN_SIGNAL_CAUSE = "recovery_fallback_return_available";
+// Minimum dwell after the hop that displaced the original owner before a return
+// signal may be surfaced. The VANA-4491 loop was a 4-second handoff↔reconciler
+// oscillation; this floor (and the positive G2 "seat produced a succeeded run"
+// evidence) makes the too-eager end structurally impossible. Env-overridable like
+// the handoff hop window so operators can tune it without a deploy.
+export const RECOVERY_FALLBACK_RETURN_MIN_DWELL_MS = Math.max(
+  60_000,
+  Math.floor(asNumber(process.env.PAPERCLIP_RECOVERY_FALLBACK_RETURN_MIN_DWELL_MS, 30 * 60 * 1000)),
+);
+// Must stay byte-identical to heartbeat.ts `RECOVERY_FALLBACK_HANDOFF_EVENT_MESSAGE`.
+// Re-declared rather than imported because heartbeat.ts imports recovery/service.ts
+// (a recovery→heartbeat import would be a cycle). `recovery-fallback-return.test.ts`
+// asserts the two are equal so they cannot drift.
+export const RECOVERY_FALLBACK_HANDOFF_EVENT_MESSAGE =
+  "Issue was handed off to the configured recovery fallback agent after transient upstream failures";
 const RESOLVED_DEPENDENCY_WAKE_BACKSTOP_CANDIDATE_LIMIT = 500;
 const SESSIONED_LOCAL_ADAPTERS = new Set([
   "claude_local",
@@ -4595,6 +4629,337 @@ function formatDuration(ms: number | null) {
       readNonEmptyString(monitor.externalRef) === latestRun.id;
   }
 
+  // VANA-4706 / Path 1 (board decision VANA-4893, 2026-10-06): surface a
+  // board-owned "the original seat recovered — return?" signal for issues a
+  // recovery-fallback handoff permanently moved to the fallback agent. This is
+  // display-only: it never rewrites `assigneeAgentId` and never changes the
+  // source issue status (Option B / VANA-4519 — no automatic round-trip). The
+  // board-owned recovery action surfaces in the "What Needs Me" attention feed
+  // (attention.ts collects `owner_type in ('user','board')` + active/escalated
+  // with no issue-status gate), so a human can perform the return manually.
+  async function returnRecoveryFallbackHoldings() {
+    const result = { created: 0, skipped: 0, issueIds: [] as string[] };
+    const now = new Date();
+
+    const held = await db
+      .select()
+      .from(issues)
+      .where(
+        and(
+          sql`${issues.previousAssigneeAgentId} is not null`,
+          sql`${issues.assigneeAgentId} is not null`,
+          sql`${issues.previousAssigneeAgentId} <> ${issues.assigneeAgentId}`,
+          isNull(issues.assigneeUserId),
+          notInArray(issues.status, ["done", "cancelled"]),
+        ),
+      );
+
+    for (const issue of held) {
+      const originalOwnerAgentId = issue.previousAssigneeAgentId;
+      if (!originalOwnerAgentId) {
+        result.skipped += 1;
+        continue;
+      }
+
+      // Establish the handoff *episode*: the earliest recovery-fallback handoff
+      // event whose from-agent is the current original owner. Because
+      // `previousAssigneeAgentId` keeps the earliest original across repeated
+      // hops, the event whose payload `previousAssigneeAgentId` equals it is the
+      // hop that first displaced the original owner. Its run id is the idempotency
+      // key (one signal per episode) and its timestamp anchors the dwell and the
+      // "recovered since" check. No matching event (pre-VANA-4491 handoff, pruned
+      // event, or a non-fallback writer of `previousAssigneeAgentId`) means we
+      // cannot tie this issue to a fallback handoff, so skip it.
+      const handoffEvent = await db
+        .select({ runId: heartbeatRunEvents.runId, createdAt: heartbeatRunEvents.createdAt })
+        .from(heartbeatRunEvents)
+        .where(
+          and(
+            eq(heartbeatRunEvents.companyId, issue.companyId),
+            eq(heartbeatRunEvents.message, RECOVERY_FALLBACK_HANDOFF_EVENT_MESSAGE),
+            sql`${heartbeatRunEvents.payload} ->> 'issueId' = ${issue.id}`,
+            sql`${heartbeatRunEvents.payload} ->> 'previousAssigneeAgentId' = ${originalOwnerAgentId}`,
+          ),
+        )
+        .orderBy(asc(heartbeatRunEvents.createdAt))
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (!handoffEvent?.runId || !handoffEvent.createdAt) {
+        result.skipped += 1;
+        continue;
+      }
+      const handoffRunId = handoffEvent.runId;
+      const handoffAt = handoffEvent.createdAt;
+
+      // G7 / idempotency: one signal per handoff episode, read across ALL statuses
+      // so a resolved/rejected/cancelled signal is never re-shown. (The partial
+      // unique index only covers active/escalated, so an all-status read is
+      // required to honour "do not re-show after reject/resolve".)
+      const priorSignal = await db
+        .select({ id: issueRecoveryActions.id })
+        .from(issueRecoveryActions)
+        .where(
+          and(
+            eq(issueRecoveryActions.companyId, issue.companyId),
+            eq(issueRecoveryActions.sourceIssueId, issue.id),
+            eq(issueRecoveryActions.cause, RECOVERY_FALLBACK_RETURN_SIGNAL_CAUSE),
+            eq(issueRecoveryActions.fingerprint, handoffRunId),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (priorSignal) {
+        result.skipped += 1;
+        continue;
+      }
+
+      // Never clobber an unrelated active recovery action. The active-per-source
+      // unique index would reject the insert anyway; skipping leaves any existing
+      // board decision intact.
+      const existingActive = await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id);
+      if (existingActive) {
+        result.skipped += 1;
+        continue;
+      }
+
+      // G4: dwell floor since the displacing handoff. This (together with the
+      // positive G2 evidence below) makes the VANA-4491 too-eager end structurally
+      // impossible: a 4-second handoff↔reconciler oscillation can never satisfy it.
+      if (now.getTime() - handoffAt.getTime() < RECOVERY_FALLBACK_RETURN_MIN_DWELL_MS) {
+        result.skipped += 1;
+        continue;
+      }
+
+      // G1: the original owner must exist in-company and be invokable / not budget-blocked.
+      const originalOwner = await getAgent(originalOwnerAgentId);
+      if (!originalOwner || originalOwner.companyId !== issue.companyId) {
+        result.skipped += 1;
+        continue;
+      }
+      if (!(await isAgentInvokable(originalOwner))) {
+        result.skipped += 1;
+        continue;
+      }
+      if (await isInvocationBudgetBlocked(issue, originalOwnerAgentId)) {
+        result.skipped += 1;
+        continue;
+      }
+
+      // G5: do not surface a return while the fallback is actively working the issue.
+      if (await hasActiveExecutionPath(issue.companyId, issue.id, null)) {
+        result.skipped += 1;
+        continue;
+      }
+
+      // G6: respect pause holds.
+      if (await isAutomaticRecoverySuppressedByPauseHold(db, issue.companyId, issue.id, treeControlSvc)) {
+        result.skipped += 1;
+        continue;
+      }
+
+      // G2 (core) + G3: the original seat must show *positive* evidence of life —
+      // a succeeded terminal run on its account strictly after the handoff — and
+      // must not currently be gated as credential-dead.
+      const seat = await evaluateOriginalSeatRecovery(originalOwner, handoffAt, now);
+      if (!seat.recoveredSinceHandoff) {
+        result.skipped += 1;
+        continue;
+      }
+      if (seat.gated) {
+        result.skipped += 1;
+        continue;
+      }
+
+      // All display conditions met → surface exactly one board-owned signal.
+      const currentAssignee = issue.assigneeAgentId ? await getAgent(issue.assigneeAgentId) : null;
+      const ownerName = originalOwner.name;
+      const fallbackName = currentAssignee?.name ?? "the recovery fallback agent";
+      try {
+        await db.insert(issueRecoveryActions).values({
+          companyId: issue.companyId,
+          sourceIssueId: issue.id,
+          recoveryIssueId: null,
+          kind: RECOVERY_FALLBACK_RETURN_SIGNAL_KIND,
+          status: "active" as const,
+          ownerType: "board" as const,
+          ownerAgentId: null,
+          ownerUserId: null,
+          previousOwnerAgentId: issue.assigneeAgentId,
+          returnOwnerAgentId: originalOwnerAgentId,
+          cause: RECOVERY_FALLBACK_RETURN_SIGNAL_CAUSE,
+          fingerprint: handoffRunId,
+          evidence: {
+            routingPolicy: STRANDED_BOARD_ESCALATION_POLICY,
+            signal: RECOVERY_FALLBACK_RETURN_SIGNAL_KIND,
+            originalOwnerAgentId,
+            fallbackAgentId: issue.assigneeAgentId,
+            handoffRunId,
+            handoffAt: handoffAt.toISOString(),
+            recoveredRunId: seat.recoveredRunId,
+            recoveredAt: seat.recoveredAt ? seat.recoveredAt.toISOString() : null,
+            accountKey: seat.accountKey,
+          },
+          nextAction:
+            `Board operator: the original owner [${ownerName}](/agents/${originalOwnerAgentId}) has recovered ` +
+            `(a run succeeded on their account after this issue was handed to ${fallbackName}). ` +
+            `To return the issue, reassign it back to ${ownerName} (set the assignee to \`${originalOwnerAgentId}\`); ` +
+            `or dismiss this action if the fallback should keep it. Paperclip does not reassign automatically ` +
+            `(Option B / VANA-4519: no automatic round-trip).`,
+          wakePolicy: {
+            type: "board_escalation",
+            reason: RECOVERY_FALLBACK_RETURN_SIGNAL_CAUSE,
+            preservesSourceAssignee: true,
+          },
+          monitorPolicy: null,
+          attemptCount: 1,
+          maxAttempts: null,
+          lastAttemptAt: now,
+        });
+      } catch (error) {
+        // A concurrent sweep created the same signal first (active-source or
+        // active-fingerprint unique index). Treat as already-surfaced.
+        if (
+          isUniqueViolation(error, "issue_recovery_actions_active_source_uq") ||
+          isUniqueViolation(error, "issue_recovery_actions_active_fingerprint_uq")
+        ) {
+          result.skipped += 1;
+          continue;
+        }
+        throw error;
+      }
+
+      await logActivity(db, {
+        companyId: issue.companyId,
+        actorType: "system",
+        actorId: "recovery",
+        agentId: null,
+        runId: null,
+        action: "issue.recovery_fallback_return_available",
+        entityType: "issue",
+        entityId: issue.id,
+        details: {
+          identifier: issue.identifier,
+          source: "recovery.recovery_fallback_return_available",
+          originalOwnerAgentId,
+          fallbackAgentId: issue.assigneeAgentId,
+          handoffRunId,
+          handoffAt: handoffAt.toISOString(),
+          recoveredRunId: seat.recoveredRunId,
+          accountKey: seat.accountKey,
+        },
+      });
+
+      result.created += 1;
+      result.issueIds.push(issue.id);
+    }
+
+    return result;
+  }
+
+  // Positive-evidence seat-recovery probe for the original owner of a
+  // fallback-held issue. "Recovered" requires a *succeeded* terminal run on the
+  // owner's account strictly after the handoff; "gated" reuses the fleet-wide
+  // account-failure gate. Account scope mirrors `getActiveAccountFailureGate` in
+  // heartbeat.ts (same env source + shared-cohort derivation). When the owner's
+  // adapter is not credential-gated (`deriveAccountKey` → null) the account
+  // collapses to the owner agent alone and the gate is inapplicable.
+  async function evaluateOriginalSeatRecovery(
+    originalOwner: typeof agents.$inferSelect,
+    handoffAt: Date,
+    now: Date,
+  ): Promise<{
+    recoveredSinceHandoff: boolean;
+    gated: boolean;
+    recoveredRunId: string | null;
+    recoveredAt: Date | null;
+    accountKey: string | null;
+  }> {
+    const accountKey = deriveAccountKey(
+      originalOwner.adapterType,
+      parseObject(originalOwner.adapterConfig).env,
+    );
+
+    let accountAgentIds: string[] = [originalOwner.id];
+    if (accountKey) {
+      const companyAgents = await db
+        .select({ id: agents.id, adapterType: agents.adapterType, adapterConfig: agents.adapterConfig })
+        .from(agents)
+        .where(eq(agents.companyId, originalOwner.companyId));
+      const siblings = companyAgents
+        .filter((candidate) =>
+          deriveAccountKey(candidate.adapterType, parseObject(candidate.adapterConfig).env) === accountKey)
+        .map((candidate) => candidate.id);
+      if (siblings.length > 0) accountAgentIds = siblings;
+    }
+
+    // G2: a succeeded terminal run on the account strictly after the handoff.
+    const recovered = await db
+      .select({ id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, originalOwner.companyId),
+          inArray(heartbeatRuns.agentId, accountAgentIds),
+          eq(heartbeatRuns.status, "succeeded"),
+          gt(heartbeatRuns.finishedAt, handoffAt),
+        ),
+      )
+      .orderBy(desc(heartbeatRuns.finishedAt))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (!recovered) {
+      return { recoveredSinceHandoff: false, gated: false, recoveredRunId: null, recoveredAt: null, accountKey };
+    }
+
+    // G3: not currently gated as credential-dead. This mirrors
+    // getActiveAccountFailureGate in heartbeat.ts exactly — same account cohort,
+    // same window, and the same *informative-only* SQL pre-filter (succeeded, or
+    // an auth-family code whose own error text corroborates a credential break).
+    // The pre-filter is load-bearing: without it the LIMIT window fills with
+    // uninformative cancellations (the heartbeat gate measured 295/301 releases
+    // were cancellations) and pushes the deciding credential-death row out, so a
+    // busy-but-dead account would read as healthy. The in-memory classifier
+    // re-applies the full rule set on top.
+    let gated = false;
+    if (accountKey) {
+      const windowStart = new Date(now.getTime() - ACCOUNT_FAILURE_GATE_DEFAULT_MAX_FAILURE_AGE_MS);
+      const recentRuns = await db
+        .select({
+          runId: heartbeatRuns.id,
+          status: heartbeatRuns.status,
+          errorCode: heartbeatRuns.errorCode,
+          errorText: heartbeatRuns.error,
+          finishedAt: heartbeatRuns.finishedAt,
+        })
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, originalOwner.companyId),
+            inArray(heartbeatRuns.agentId, accountAgentIds),
+            gte(heartbeatRuns.finishedAt, windowStart),
+            or(
+              eq(heartbeatRuns.status, "succeeded"),
+              and(
+                inArray(heartbeatRuns.errorCode, [...ACCOUNT_GATE_INFORMATIVE_ERROR_CODES]),
+                sql`left(coalesce(${heartbeatRuns.error}, ''), ${ACCOUNT_GATE_CREDENTIAL_ERROR_TEXT_MAX_CHARS}) ~* ${ACCOUNT_GATE_CREDENTIAL_ERROR_TEXT_PATTERN_SOURCE}`,
+              ),
+            ),
+          ),
+        )
+        .orderBy(desc(heartbeatRuns.finishedAt))
+        .limit(5);
+      gated = classifyAccountFailureGate(accountKey, recentRuns, { now }) !== null;
+    }
+
+    return {
+      recoveredSinceHandoff: true,
+      gated,
+      recoveredRunId: recovered.id,
+      recoveredAt: recovered.finishedAt ?? null,
+      accountKey,
+    };
+  }
+
   async function reconcileStrandedAssignedIssues(opts?: { issueCreatedAtGte?: Date | null }) {
     const candidates = await db
       .select()
@@ -4626,6 +4991,7 @@ function formatDuration(ms: number | null) {
       recoveryActionRenudged: 0,
       recoveryActionReturnedToOwner: 0,
       recoveryActionBoardEscalated: 0,
+      recoveryFallbackReturnSignalsCreated: 0,
       waitingOnReviewResolved: 0,
       providerQuotaMonitored: 0,
       recentProgressExempted: 0,
@@ -5388,6 +5754,16 @@ function formatDuration(ms: number | null) {
     result.escalated += activeRecovery.escalated;
     result.skipped += activeRecovery.skipped;
     result.issueIds.push(...activeRecovery.issueIds);
+
+    // VANA-4706 / Path 1: surface board-owned return signals for recovery-fallback
+    // holdings whose original seat has recovered. Display-only (no reassignment,
+    // no status change); replaces the removed pre-failover auto-return that board
+    // Option B retired (VANA-4519).
+    const returnSignals = await returnRecoveryFallbackHoldings();
+    result.recoveryFallbackReturnSignalsCreated = returnSignals.created;
+    result.skipped += returnSignals.skipped;
+    result.issueIds.push(...returnSignals.issueIds);
+
     result.issueIds = [...new Set(result.issueIds)];
 
     return result;
@@ -7182,6 +7558,7 @@ function formatDuration(ms: number | null) {
     recordWatchdogDecision,
     scanSilentActiveRuns,
     reconcileStrandedAssignedIssues,
+    returnRecoveryFallbackHoldings,
     sweepStaleIssueLocks,
     buildIssueGraphLivenessAutoRecoveryPreview,
     reconcileResolvedDependencyWakeBackstop,
