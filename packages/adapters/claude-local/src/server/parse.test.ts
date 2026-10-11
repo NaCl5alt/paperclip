@@ -744,6 +744,14 @@ describe("isClaudeAccountQuotaExhausted", () => {
       isClaudeAccountQuotaExhausted({ errorMessage: "Your credit balance is too low to run this." }),
     ).toBe(true);
   });
+
+  // VANA-3253: pins the regex-term removal on its own. The stdout-exclusion tests
+  // above stay green even if `usage-credits` is put back into the regex (stdout is
+  // never scanned), so the two fixes mask each other. Here the bare token sits on
+  // the failure surface, where only the regex decides.
+  it("does not treat a bare `usage-credits` token on the failure surface as account-quota exhaustion", () => {
+    expect(isClaudeAccountQuotaExhausted({ errorMessage: "usage-credits" })).toBe(false);
+  });
 });
 
 describe("detectIncompleteToolCall", () => {
