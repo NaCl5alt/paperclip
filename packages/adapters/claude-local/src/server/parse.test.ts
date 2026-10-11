@@ -219,6 +219,13 @@ describe("isClaudeTransientUpstreamError", () => {
     );
   });
 
+  it("classifies the acpx-lane session-limit surface as provider quota (VANA-5107)", () => {
+    // The exact text the fleet saw as 10 acpx_turn_failed runs on 09-16, where
+    // the acpx engine prefixes the backend message with "Internal error:".
+    const errorMessage = "Internal error: You've hit your session limit · resets 1pm (Asia/Tokyo)";
+    expect(isClaudeProviderQuotaError({ errorMessage })).toBe(true);
+  });
+
   it("classifies Anthropic API rate_limit_error and overloaded_error as transient", () => {
     expect(
       isClaudeTransientUpstreamError({

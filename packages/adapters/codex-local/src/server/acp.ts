@@ -37,7 +37,12 @@ import {
 } from "@paperclipai/adapter-utils/server-utils";
 import { createWorkspaceRestoreTeardown } from "@paperclipai/adapter-utils/workspace-restore-teardown";
 import { normalizeCodexModel } from "../index.js";
-import { classifyCodexAuthRefreshFailure } from "./parse.js";
+import {
+  classifyCodexAuthRefreshFailure,
+  extractCodexRetryNotBefore,
+  isCodexAccountQuotaExhausted,
+  isCodexProviderQuotaError,
+} from "./parse.js";
 import { copyBackCodexAuth } from "./codex-auth-copyback.js";
 import { buildCodexAuthInboundProvision } from "./codex-auth-merge-scripts.js";
 import {
@@ -299,6 +304,64 @@ function withCodexAuthRefreshFailureClassification(result: AdapterExecutionResul
   };
 }
 
+// VANA-5107: the acpx engine classifies every failed terminal as the opaque
+// `acpx_turn_failed` with no error family, so a Codex provider-quota / credit
+// exhaustion that surfaces through the ACP lane (terminal "Internal error",
+// the real quota text only in the final output text) never reaches the
+// recovery service's provider-quota handling. This post-classifies such a
+// failure the same way the Codex CLI lane does (execute.ts), reusing the single
+// `isCodexProviderQuotaError` phrase table so the wording is not duplicated.
+//
+// VANA-3253/3255: we scan ONLY the bounded failure surface (errorMessage,
+// run summary = the final output segment, stopReason) — never the full output
+// transcript — because the quota wording collides with echoed prompts and an
+// agent's own prose. The last output segment is where the ACP backend surfaces
+// the provider error, so this captures the observed cases without the
+// transcript-wide false positives.
+export function withCodexProviderQuotaClassification(result: AdapterExecutionResult): AdapterExecutionResult {
+  if ((result.exitCode ?? 0) === 0) return result;
+  // Only upgrade an unclassified acpx failure. A transport-level code
+  // (duplex_channel_lost), an auth refresh family, or an already-set family
+  // is more specific and must win.
+  if (result.errorFamily) return result;
+  if (result.errorCode && !result.errorCode.startsWith("acpx_")) return result;
+
+  const resultJson = parseObject(result.resultJson);
+  const stopReason = asString(resultJson.stopReason, "");
+  const failureSurface = {
+    errorMessage: [result.errorMessage ?? "", result.summary ?? "", stopReason]
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .join("\n"),
+  };
+  if (!isCodexProviderQuotaError(failureSurface)) return result;
+  const accountQuotaExhausted = isCodexAccountQuotaExhausted(failureSurface);
+  // Match the Codex CLI lane (execute.ts): a resettable usage-limit window
+  // carries a retry clock the recovery service schedules against. A reset-less
+  // credit depletion has none (extractCodexRetryNotBefore returns null).
+  const retryNotBefore = extractCodexRetryNotBefore(failureSurface)?.toISOString() ?? null;
+
+  return {
+    ...result,
+    errorCode: "provider_quota",
+    errorFamily: "provider_quota",
+    ...(accountQuotaExhausted ? { accountQuotaExhausted: true } : {}),
+    ...(retryNotBefore ? { retryNotBefore } : {}),
+    resultJson: {
+      ...(result.resultJson ?? {}),
+      errorFamily: "provider_quota",
+      ...(accountQuotaExhausted ? { accountQuotaExhausted: true } : {}),
+      ...(retryNotBefore
+        ? {
+            retryNotBefore,
+            transientRetryNotBefore: retryNotBefore,
+            providerQuotaRetryNotBefore: retryNotBefore,
+          }
+        : {}),
+    },
+  };
+}
+
 /**
  * Classify billing the same way the Codex CLI lane does so ACP runs land in
  * the cost ledger with a real provider/billingType instead of acpx/unknown.
@@ -346,7 +409,9 @@ export function createCodexAcpExecutor(options: CodexAcpExecutorOptions = {}): C
       ...ctx,
       config: buildCodexAcpConfig(ctx.config),
     });
-    return withCodexAuthRefreshFailureClassification(result);
+    return withCodexAuthRefreshFailureClassification(
+      withCodexProviderQuotaClassification(result),
+    );
   };
 }
 

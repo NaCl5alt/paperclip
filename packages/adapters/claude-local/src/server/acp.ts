@@ -50,7 +50,13 @@ import {
 } from "./probe-diagnostics.js";
 import { createWorkspaceRestoreTeardown } from "@paperclipai/adapter-utils/workspace-restore-teardown";
 import { buildLocalAdapterTestProbeEnv } from "./probe-env.js";
-import { detectClaudeLoginRequired, parseClaudeStreamJson } from "./parse.js";
+import {
+  detectClaudeLoginRequired,
+  extractClaudeRetryNotBefore,
+  isClaudeAccountQuotaExhausted,
+  isClaudeProviderQuotaError,
+  parseClaudeStreamJson,
+} from "./parse.js";
 import { buildClaudeProbePermissionArgs } from "./permissions.js";
 import { ADAPTER_AUTH_MISSING_CHECK_CODE } from "./auth-check.js";
 import { SANDBOX_INSTALL_COMMAND } from "../index.js";
@@ -340,6 +346,66 @@ export function mapClaudeAcpAuthErrorCode(
   return { ...result, errorCode: CLAUDE_AUTH_REQUIRED_ERROR_CODE };
 }
 
+// VANA-5107: the acpx engine classifies every failed terminal as the opaque
+// `acpx_turn_failed` with no error family, so a Claude provider-quota (session
+// / usage / weekly limit, reset-less spend-limit) failure that surfaces through
+// the ACP lane never reaches the recovery service's provider-quota handling.
+// This post-classifies such a failure the same way the Claude CLI lane does,
+// reusing the single `isClaudeProviderQuotaError` phrase table so the wording is
+// not duplicated.
+//
+// VANA-3253/3255: we scan ONLY the bounded failure surface (errorMessage, run
+// summary = the final output segment, stopReason) and the parsed result — never
+// the full stdout transcript — because the quota wording collides with echoed
+// prompts and an agent's own prose (measured 197/197 false positives on the full
+// transcript). `parsed` is forwarded so the predicate's max-turns / unknown-
+// session guards still fire.
+export function mapClaudeAcpProviderQuota(
+  result: AdapterExecutionResult,
+): AdapterExecutionResult {
+  if ((result.exitCode ?? 0) === 0) return result;
+  // Only upgrade an unclassified acpx failure. A transport-level code, an
+  // already-set family, or the Claude-specific auth code (mapped before this
+  // runs, so it is no longer acpx_-prefixed) is more specific and must win.
+  if (result.errorFamily) return result;
+  if (result.errorCode && !result.errorCode.startsWith("acpx_")) return result;
+  const resultJson = parseObject(result.resultJson);
+  const stopReason = asString(resultJson.stopReason, "");
+  const failureSurface = {
+    parsed: resultJson,
+    errorMessage: [result.errorMessage ?? "", result.summary ?? "", stopReason]
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .join("\n"),
+  };
+  if (!isClaudeProviderQuotaError(failureSurface)) return result;
+  const accountQuotaExhausted = isClaudeAccountQuotaExhausted(failureSurface);
+  // Match the Claude CLI lane: a resettable session/usage-limit window carries a
+  // retry clock the recovery service schedules against; a reset-less spend-limit
+  // exhaustion has none (extractClaudeRetryNotBefore returns null).
+  const retryNotBefore = extractClaudeRetryNotBefore(failureSurface)?.toISOString() ?? null;
+
+  return {
+    ...result,
+    errorCode: "provider_quota",
+    errorFamily: "provider_quota",
+    ...(accountQuotaExhausted ? { accountQuotaExhausted: true } : {}),
+    ...(retryNotBefore ? { retryNotBefore } : {}),
+    resultJson: {
+      ...(result.resultJson ?? {}),
+      errorFamily: "provider_quota",
+      ...(accountQuotaExhausted ? { accountQuotaExhausted: true } : {}),
+      ...(retryNotBefore
+        ? {
+            retryNotBefore,
+            transientRetryNotBefore: retryNotBefore,
+            providerQuotaRetryNotBefore: retryNotBefore,
+          }
+        : {}),
+    },
+  };
+}
+
 export function createClaudeAcpExecutor(options: ClaudeAcpExecutorOptions = {}): ClaudeAcpExecutor {
   let executor: ClaudeAcpExecutor | null = null;
   return async (ctx) => {
@@ -353,7 +419,7 @@ export function createClaudeAcpExecutor(options: ClaudeAcpExecutorOptions = {}):
       ...ctx,
       config: buildClaudeAcpConfig(ctx.config),
     });
-    return mapClaudeAcpAuthErrorCode(result);
+    return mapClaudeAcpProviderQuota(mapClaudeAcpAuthErrorCode(result));
   };
 }
 

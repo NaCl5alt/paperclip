@@ -12,6 +12,16 @@ const CODEX_USAGE_LIMIT_RE =
   /you(?:'|’)ve hit your usage limit for .+\.\s+switch to another model now,\s+or try again at\s+([^.!\n]+)(?:[.!]|\n|$)/i;
 const CODEX_PROVIDER_QUOTA_RE =
   /(?:you(?:'|’)ve hit your usage limit|usage limit|model (?:is )?at capacity|at capacity for this model|capacity limit)/i;
+// VANA-5107 / VANA-4340: a reset-less workspace credit depletion (the Cursor/Wham
+// "out of credits" surface) is a provider-quota failure that, unlike the
+// usage-limit surface, carries no reset clock — it only clears on a manual
+// refill. It is a sub-class of provider quota (mirrors claude-local's
+// `isClaudeAccountQuotaExhausted`, VANA-2662): callers classify it as
+// `provider_quota` for recovery routing but also flag `accountQuotaExhausted`
+// so the heartbeat hands the issue straight to the recovery fallback instead of
+// scheduling a futile bounded retry.
+const CODEX_ACCOUNT_QUOTA_EXHAUSTED_RE =
+  /(?:out\s+of\s+credits|workspace\s+owner\s+to\s+refill|insufficient\s+credits|credit\s+balance\s+is\s+too\s+low)/i;
 const CODEX_REFRESH_TOKEN_REUSED_RE =
   /(?:refresh[_\s-]?token[_\s-]?reused|refresh token (?:has )?already been used|token reuse detected)/i;
 const CODEX_REFRESH_TOKEN_EXPIRED_RE =
@@ -324,5 +334,24 @@ export function isCodexProviderQuotaError(input: {
   errorMessage?: string | null;
 }): boolean {
   const haystack = buildCodexErrorHaystack(input);
-  return CODEX_PROVIDER_QUOTA_RE.test(haystack) || extractCodexRetryNotBefore(input) != null;
+  return (
+    CODEX_PROVIDER_QUOTA_RE.test(haystack) ||
+    CODEX_ACCOUNT_QUOTA_EXHAUSTED_RE.test(haystack) ||
+    extractCodexRetryNotBefore(input) != null
+  );
+}
+
+// VANA-5107: reset-less workspace credit depletion ("out of credits") is a
+// sub-class of `isCodexProviderQuotaError` — it is always also provider quota,
+// but it carries no reset clock, so the heartbeat treats it specially by handing
+// the issue off immediately instead of scheduling a bounded retry. Callers gate
+// on `isCodexProviderQuotaError === true` first; this only refines it (same shape
+// as claude-local's `isClaudeAccountQuotaExhausted`, VANA-2662).
+export function isCodexAccountQuotaExhausted(input: {
+  stdout?: string | null;
+  stderr?: string | null;
+  errorMessage?: string | null;
+}): boolean {
+  const haystack = buildCodexErrorHaystack(input);
+  return CODEX_ACCOUNT_QUOTA_EXHAUSTED_RE.test(haystack);
 }

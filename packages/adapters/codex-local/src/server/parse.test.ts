@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   classifyCodexAuthRefreshFailure,
   extractCodexRetryNotBefore,
+  isCodexAccountQuotaExhausted,
   isCodexHarnessCrash,
   isCodexProviderQuotaError,
   isCodexTransientUpstreamError,
@@ -245,5 +246,32 @@ describe("isCodexTransientUpstreamError", () => {
         ].join("\n"),
       }),
     ).toBe(false);
+  });
+});
+
+describe("isCodexAccountQuotaExhausted (VANA-5107 / VANA-4340)", () => {
+  // The exact Cursor/Wham surface the fleet saw as 140 adapter_failed runs
+  // (09-03〜09-12) and then as 17 acpx_turn_failed "Internal error" runs (09-28).
+  const CREDIT_TEXT =
+    "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.";
+
+  it("classifies the reset-less workspace credit depletion as provider quota AND account-quota exhausted", () => {
+    expect(isCodexProviderQuotaError({ errorMessage: CREDIT_TEXT })).toBe(true);
+    expect(isCodexAccountQuotaExhausted({ errorMessage: CREDIT_TEXT })).toBe(true);
+    // Reset-less: no retry clock to extract.
+    expect(extractCodexRetryNotBefore({ errorMessage: CREDIT_TEXT })).toBeNull();
+  });
+
+  it("keeps the resettable usage-limit surface as provider quota but NOT account-quota exhausted", () => {
+    const usageLimit =
+      "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at 11:31 PM.";
+    expect(isCodexProviderQuotaError({ errorMessage: usageLimit })).toBe(true);
+    expect(isCodexAccountQuotaExhausted({ errorMessage: usageLimit })).toBe(false);
+  });
+
+  it("does not classify a network failure as provider quota or account-quota exhausted", () => {
+    const network = "Internal error: API Error: Unable to connect to API (ENOTFOUND)";
+    expect(isCodexProviderQuotaError({ errorMessage: network })).toBe(false);
+    expect(isCodexAccountQuotaExhausted({ errorMessage: network })).toBe(false);
   });
 });

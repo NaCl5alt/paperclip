@@ -44,6 +44,7 @@ vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
 
 import {
   mapClaudeAcpAuthErrorCode,
+  mapClaudeAcpProviderQuota,
   probeClaudeAcpSandboxLogin,
   testClaudeAcpEnvironment,
 } from "./acp.js";
@@ -139,6 +140,72 @@ describe("mapClaudeAcpAuthErrorCode", () => {
     };
 
     expect(mapClaudeAcpAuthErrorCode(engineResult).errorCode).toBeNull();
+  });
+});
+
+describe("mapClaudeAcpProviderQuota (VANA-5107)", () => {
+  const base: AdapterExecutionResult = {
+    exitCode: 1,
+    signal: null,
+    timedOut: false,
+    errorMessage: "Internal error",
+    errorCode: "acpx_turn_failed",
+    resultJson: { status: "failed", stopReason: "turn_failed" },
+  };
+
+  it("upgrades a Claude session-limit acpx failure to provider_quota", () => {
+    // The exact text the fleet saw as 10 acpx_turn_failed runs on 09-16.
+    const out = mapClaudeAcpProviderQuota({
+      ...base,
+      summary: "Internal error: You've hit your session limit · resets 1pm (Asia/Tokyo)",
+    });
+    expect(out.errorCode).toBe("provider_quota");
+    expect(out.errorFamily).toBe("provider_quota");
+    expect((out.resultJson as Record<string, unknown>).errorFamily).toBe("provider_quota");
+    // A resettable session limit is not a reset-less account exhaustion.
+    expect(out.accountQuotaExhausted).toBeUndefined();
+    // The reset clock is extracted so the recovery service can schedule against it.
+    expect(out.retryNotBefore).toBeTruthy();
+  });
+
+  it("sets accountQuotaExhausted for a reset-less spend-limit failure", () => {
+    const out = mapClaudeAcpProviderQuota({
+      ...base,
+      summary: "Claude usage limit reached. Your monthly spend limit has been reached.",
+    });
+    expect(out.errorCode).toBe("provider_quota");
+    expect(out.accountQuotaExhausted).toBe(true);
+  });
+
+  it("leaves a network (ENOTFOUND) acpx failure as acpx_turn_failed", () => {
+    const out = mapClaudeAcpProviderQuota({
+      ...base,
+      errorMessage: "Internal error: API Error: Unable to connect to API (ENOTFOUND)",
+    });
+    expect(out.errorCode).toBe("acpx_turn_failed");
+    expect(out.errorFamily).toBeUndefined();
+  });
+
+  it("does not override the Claude auth code (mapped before this runs)", () => {
+    const out = mapClaudeAcpProviderQuota({
+      ...base,
+      errorCode: "claude_auth_required",
+      summary: "You've hit your session limit · resets 1pm (Asia/Tokyo)",
+    });
+    expect(out.errorCode).toBe("claude_auth_required");
+    expect(out.errorFamily).toBeUndefined();
+  });
+
+  it("does not touch a clean (exitCode 0) result", () => {
+    const out = mapClaudeAcpProviderQuota({
+      ...base,
+      exitCode: 0,
+      errorCode: null,
+      errorMessage: null,
+      summary: "discussing the session limit feature",
+    });
+    expect(out.errorCode).toBeNull();
+    expect(out.errorFamily).toBeUndefined();
   });
 });
 

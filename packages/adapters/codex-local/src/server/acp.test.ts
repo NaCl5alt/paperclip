@@ -29,6 +29,7 @@ import {
   resolveCodexExecutionEngine,
   resolveCodexExecutionEngineForRun,
   testCodexAcpEnvironment,
+  withCodexProviderQuotaClassification,
 } from "./acp.js";
 
 // A local stand-in for a sandbox runner: runs the managed-runtime staging
@@ -1273,6 +1274,77 @@ describe("codex_local ACP lane", () => {
     expect(second.exitCode).toBe(0);
     expect(runtimes).toHaveLength(2);
     expect(runtimes[1]?.ensureInputs[0]?.resumeSessionId).toBe("acp-1");
+  });
+});
+
+describe("withCodexProviderQuotaClassification (VANA-5107)", () => {
+  // The acpx engine surfaces a Codex credit exhaustion as a generic
+  // acpx_turn_failed / "Internal error" terminal; the real quota text only
+  // reaches the final output segment (result.summary).
+  const base = {
+    exitCode: 1,
+    signal: null,
+    timedOut: false,
+    errorCode: "acpx_turn_failed" as string | null,
+    errorMessage: "Internal error",
+    resultJson: { status: "failed", stopReason: "turn_failed" } as Record<string, unknown>,
+  };
+
+  it("upgrades a credit-depletion acpx failure to provider_quota + accountQuotaExhausted", () => {
+    const out = withCodexProviderQuotaClassification({
+      ...base,
+      summary:
+        "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.",
+    });
+    expect(out.errorCode).toBe("provider_quota");
+    expect(out.errorFamily).toBe("provider_quota");
+    expect(out.accountQuotaExhausted).toBe(true);
+    expect((out.resultJson as Record<string, unknown>).errorFamily).toBe("provider_quota");
+    expect((out.resultJson as Record<string, unknown>).accountQuotaExhausted).toBe(true);
+    // Reset-less: no retry clock.
+    expect(out.retryNotBefore).toBeUndefined();
+  });
+
+  it("upgrades a resettable usage-limit acpx failure to provider_quota WITHOUT accountQuotaExhausted", () => {
+    const out = withCodexProviderQuotaClassification({
+      ...base,
+      summary: "You've hit your usage limit. try again at 11:31 PM.",
+    });
+    expect(out.errorCode).toBe("provider_quota");
+    expect(out.errorFamily).toBe("provider_quota");
+    expect(out.accountQuotaExhausted).toBeUndefined();
+  });
+
+  it("leaves a network (ENOTFOUND) acpx failure as acpx_turn_failed", () => {
+    const out = withCodexProviderQuotaClassification({
+      ...base,
+      errorMessage: "Internal error: API Error: Unable to connect to API (ENOTFOUND)",
+      summary: "",
+    });
+    expect(out.errorCode).toBe("acpx_turn_failed");
+    expect(out.errorFamily).toBeUndefined();
+  });
+
+  it("does not touch a clean (exitCode 0) result", () => {
+    const out = withCodexProviderQuotaClassification({
+      ...base,
+      exitCode: 0,
+      errorCode: null,
+      errorMessage: null,
+      summary: "out of credits",
+    });
+    expect(out.errorCode).toBeNull();
+    expect(out.errorFamily).toBeUndefined();
+  });
+
+  it("does not override a more specific transport code (duplex_channel_lost)", () => {
+    const out = withCodexProviderQuotaClassification({
+      ...base,
+      errorCode: "duplex_channel_lost",
+      summary: "Your workspace is out of credits.",
+    });
+    expect(out.errorCode).toBe("duplex_channel_lost");
+    expect(out.errorFamily).toBeUndefined();
   });
 });
 
