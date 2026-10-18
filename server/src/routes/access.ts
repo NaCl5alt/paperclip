@@ -4185,6 +4185,11 @@ export function accessRoutes(
       const companyId = req.params.companyId as string;
       const requestId = req.params.requestId as string;
       await assertCompanyPermission(req, companyId, "joins:approve");
+      // Approval turns the requester-supplied agentDefaultsPayload into a real
+      // agent's adapterConfig without the agent hire guards, so a human decides.
+      if (req.actor.type === "agent") {
+        throw forbidden("Only board users can approve join requests");
+      }
 
       const existing = await db
         .select()

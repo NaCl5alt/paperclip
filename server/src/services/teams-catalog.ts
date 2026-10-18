@@ -849,6 +849,7 @@ export function teamsCatalogService(db: Db) {
       mode: "agent_safe",
       sourceCompanyId: companyId,
       allowHostWorkspaceCommands: options.actor?.actorType === "user",
+      allowAgentPrivileges: options.actor?.actorType === "user",
     });
     portabilityPreview.warnings.push(...prepared.warnings);
     portabilityPreview.errors.push(...prepared.errors);
@@ -924,6 +925,7 @@ export function teamsCatalogService(db: Db) {
       mode: "agent_safe",
       sourceCompanyId: companyId,
       allowHostWorkspaceCommands: options.actor?.actorType === "user",
+      allowAgentPrivileges: options.actor?.actorType === "user",
     });
     if (importPreview.errors.length > 0) {
       throw unprocessable(`Catalog team import preview has errors: ${importPreview.errors.join("; ")}`);
@@ -947,6 +949,7 @@ export function teamsCatalogService(db: Db) {
         mode: "agent_safe",
         sourceCompanyId: companyId,
         allowHostWorkspaceCommands: options.actor?.actorType === "user",
+        allowAgentPrivileges: options.actor?.actorType === "user",
       },
     );
     warnings.push(...await prepareSkillInstalls(companyId, prepared));

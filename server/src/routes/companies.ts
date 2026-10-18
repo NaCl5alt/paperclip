@@ -1115,6 +1115,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       mode: "agent_safe",
       sourceCompanyId: companyId,
       allowHostWorkspaceCommands: req.actor.type === "board",
+      allowAgentPrivileges: req.actor.type === "board",
     });
     res.json(preview);
   });
@@ -1135,6 +1136,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
       sourceCompanyId: companyId,
       pauseAutomations: body.pauseAutomations === true,
       allowHostWorkspaceCommands: req.actor.type === "board",
+      allowAgentPrivileges: req.actor.type === "board",
     });
     await logActivity(db, {
       companyId: result.company.id,

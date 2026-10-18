@@ -182,7 +182,7 @@ describe("teamsCatalogService", () => {
         }),
         source: expect.objectContaining({ type: "inline" }),
       }),
-      { mode: "agent_safe", sourceCompanyId: "company-1", allowHostWorkspaceCommands: false },
+      { mode: "agent_safe", sourceCompanyId: "company-1", allowHostWorkspaceCommands: false, allowAgentPrivileges: false },
     );
   });
 
@@ -200,7 +200,7 @@ describe("teamsCatalogService", () => {
           agents: false,
         }),
       }),
-      { mode: "agent_safe", sourceCompanyId: "company-1", allowHostWorkspaceCommands: false },
+      { mode: "agent_safe", sourceCompanyId: "company-1", allowHostWorkspaceCommands: false, allowAgentPrivileges: false },
     );
   });
 
@@ -217,7 +217,7 @@ describe("teamsCatalogService", () => {
       await svc.previewCatalogTeamImport("company-1", "content-machine", { actor });
       await svc.installCatalogTeam("company-1", "core-exec-team", { actor });
 
-      const expected = expect.objectContaining({ mode: "agent_safe", allowHostWorkspaceCommands: allowed });
+      const expected = expect.objectContaining({ mode: "agent_safe", allowHostWorkspaceCommands: allowed, allowAgentPrivileges: allowed });
       expect(mockCompanyPortabilityService.previewImport).toHaveBeenCalledTimes(2);
       for (const call of mockCompanyPortabilityService.previewImport.mock.calls) {
         expect(call[1]).toEqual(expected);
@@ -389,7 +389,7 @@ describe("teamsCatalogService", () => {
         secretValues: { "agent:ceo:OPENAI_API_KEY": "sk-imported" },
       }),
       null,
-      { mode: "agent_safe", sourceCompanyId: "company-1", allowHostWorkspaceCommands: false },
+      { mode: "agent_safe", sourceCompanyId: "company-1", allowHostWorkspaceCommands: false, allowAgentPrivileges: false },
     );
   });
 

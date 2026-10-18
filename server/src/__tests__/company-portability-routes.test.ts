@@ -1096,7 +1096,7 @@ describe.sequential("company portability routes", () => {
     expect(mockCompanyPortabilityService.importBundle).toHaveBeenCalledWith(
       { ...importRequest, pauseAutomations: true },
       null,
-      { mode: "agent_safe", sourceCompanyId: companyId, pauseAutomations: true, allowHostWorkspaceCommands: false },
+      { mode: "agent_safe", sourceCompanyId: companyId, pauseAutomations: true, allowHostWorkspaceCommands: false, allowAgentPrivileges: false },
     );
   });
 
@@ -1125,7 +1125,7 @@ describe.sequential("company portability routes", () => {
       expect(preview.status).toBe(200);
       expect(mockCompanyPortabilityService.previewImport).toHaveBeenCalledWith(
         importRequest,
-        expect.objectContaining({ mode: "agent_safe", allowHostWorkspaceCommands: allowed }),
+        expect.objectContaining({ mode: "agent_safe", allowHostWorkspaceCommands: allowed, allowAgentPrivileges: allowed }),
       );
 
       const apply = await request(app).post(`/api/companies/${companyId}/imports/apply`).send(importRequest);
@@ -1133,7 +1133,7 @@ describe.sequential("company portability routes", () => {
       expect(mockCompanyPortabilityService.importBundle).toHaveBeenCalledWith(
         importRequest,
         allowed ? "user-1" : null,
-        expect.objectContaining({ mode: "agent_safe", allowHostWorkspaceCommands: allowed }),
+        expect.objectContaining({ mode: "agent_safe", allowHostWorkspaceCommands: allowed, allowAgentPrivileges: allowed }),
       );
     }
   });

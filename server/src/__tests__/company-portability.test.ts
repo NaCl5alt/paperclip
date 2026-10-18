@@ -5492,6 +5492,95 @@ describe("company portability", () => {
     expect(preview.errors).toContain("Safe import does not allow project app workspace default setupCommand.");
   });
 
+  describe("agent permissions on agent-safe imports", () => {
+    function grantImport(extensionLines: string[]) {
+      return {
+        source: {
+          type: "inline" as const,
+          files: {
+            "COMPANY.md": "---\nname: Import\nincludes:\n  - agents/coder/AGENTS.md\n---\n",
+            "agents/coder/AGENTS.md": "---\nname: Coder\nslug: coder\nkind: agent\n---\n\n# Coder\n",
+            ".paperclip.yaml": [
+              "schema: paperclip/v1",
+              "agents:",
+              "  coder:",
+              "    adapter:",
+              "      type: codex_local",
+              "      config: {}",
+              ...extensionLines,
+              "",
+            ].join("\n"),
+          },
+        },
+        include: { company: false, agents: true, projects: false, issues: false },
+        target: { mode: "existing_company" as const, companyId: "company-1" },
+        collisionStrategy: "rename" as const,
+      };
+    }
+
+    const grants = ["    permissionGrants:", "      - permissionKey: users:manage_permissions"];
+    const canCreate = ["    permissions:", "      canCreateAgents: true"];
+
+    beforeEach(() => {
+      agentSvc.list.mockResolvedValue([]);
+      agentSvc.create.mockImplementation(async (_companyId: string, input: Record<string, unknown>) => ({
+        id: "agent-imported",
+        name: input.name,
+        adapterType: input.adapterType,
+        adapterConfig: input.adapterConfig,
+        status: input.status,
+      }));
+    });
+
+    it("rejects manifest permissionGrants with 403 before creating the agent", async () => {
+      const portability = companyPortabilityService({} as any);
+      await expect(portability.importBundle(grantImport(grants), null, {
+        mode: "agent_safe",
+        sourceCompanyId: "company-1",
+      })).rejects.toMatchObject({
+        status: 403,
+        message: expect.stringContaining("agents.coder.permissionGrants"),
+      });
+      expect(agentSvc.create).not.toHaveBeenCalled();
+      expect(accessSvc.setPrincipalPermission).not.toHaveBeenCalledWith(
+        "company-1", "agent", expect.anything(), "users:manage_permissions", true, expect.anything(), expect.anything(),
+      );
+    });
+
+    it("rejects manifest permissions.canCreateAgents with 403 before creating the agent", async () => {
+      const portability = companyPortabilityService({} as any);
+      await expect(portability.importBundle(grantImport(canCreate), null, {
+        mode: "agent_safe",
+        sourceCompanyId: "company-1",
+      })).rejects.toMatchObject({
+        status: 403,
+        message: expect.stringContaining("agents.coder.permissions.canCreateAgents"),
+      });
+      expect(agentSvc.create).not.toHaveBeenCalled();
+    });
+
+    it("surfaces the same refusal as a preview error", async () => {
+      const portability = companyPortabilityService({} as any);
+      const preview = await portability.previewImport(grantImport(grants), {
+        mode: "agent_safe",
+        sourceCompanyId: "company-1",
+      });
+      expect(preview.errors.join(" ")).toContain("agents.coder.permissionGrants");
+    });
+
+    it("applies the grants when the caller opts in (board)", async () => {
+      const portability = companyPortabilityService({} as any);
+      await portability.importBundle(grantImport(grants), "user-1", {
+        mode: "agent_safe",
+        sourceCompanyId: "company-1",
+        allowAgentPrivileges: true,
+      });
+      expect(accessSvc.setPrincipalPermission).toHaveBeenCalledWith(
+        "company-1", "agent", "agent-imported", "users:manage_permissions", true, "user-1", null,
+      );
+    });
+  });
+
   describe("host-executed workspace commands on agent-safe imports", () => {
     function coderImport(extensionLines: string[], extra: Record<string, unknown> = {}) {
       return {

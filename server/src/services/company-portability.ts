@@ -323,6 +323,31 @@ function collectImportedAgentWorkspaceCommandPaths(
   return paths;
 }
 
+// Privilege-bearing parts of a manifest agent: explicit permission grants and
+// permissions beyond the benign defaults. hire rejects `permissions` outright and
+// PATCH /permissions only toggles two flags, so a non-board import must not be
+// the wider path.
+function collectImportedAgentPrivilegePaths(agents: CompanyPortabilityAgentManifestEntry[]) {
+  const paths: string[] = [];
+  for (const agent of agents) {
+    const prefix = `agents.${agent.slug}`;
+    if ((agent.permissionGrants ?? []).length > 0) paths.push(`${prefix}.permissionGrants`);
+    const permissions = isPlainRecord(agent.permissions) ? agent.permissions : {};
+    for (const [key, value] of Object.entries(permissions)) {
+      const benign =
+        key === "canCreateSkills" ||
+        (key === "canCreateAgents" && value !== true) ||
+        (key === "trustPreset" && value === "standard");
+      if (!benign) paths.push(`${prefix}.permissions.${key}`);
+    }
+  }
+  return paths;
+}
+
+function privilegeImportMessage(paths: string[]) {
+  return `Safe import does not allow non-board callers to grant agent permissions (${paths.join(", ")}).`;
+}
+
 function hostWorkspaceCommandImportMessage(paths: string[]) {
   return `Safe import does not allow creating agents with host-executed workspace commands (${paths.join(", ")}).`;
 }
@@ -772,6 +797,7 @@ type ImportPlanInternal = {
   collisionStrategy: CompanyPortabilityCollisionStrategy;
   selectedAgents: CompanyPortabilityAgentManifestEntry[];
   hostWorkspaceCommandPaths: string[];
+  privilegePaths: string[];
 };
 
 type ImportMode = "board_full" | "agent_safe";
@@ -786,6 +812,8 @@ type ImportBehaviorOptions = {
    * It mirrors the agent hire/PATCH guard; board_full imports ignore it.
    */
   allowHostWorkspaceCommands?: boolean;
+  /** Same gate for manifest `permissions` / `permissionGrants`; board callers only. */
+  allowAgentPrivileges?: boolean;
 };
 
 type AgentLike = {
@@ -4897,6 +4925,13 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       errors.push(hostWorkspaceCommandImportMessage(hostWorkspaceCommandPaths));
     }
 
+    const privilegePaths = mode === "agent_safe" && options?.allowAgentPrivileges !== true
+      ? collectImportedAgentPrivilegePaths(selectedAgents)
+      : [];
+    if (privilegePaths.length > 0) {
+      errors.push(privilegeImportMessage(privilegePaths));
+    }
+
     const availableSkillKeys = new Set(source.manifest.skills.map((skill) => skill.key));
     const availableSkillSlugs = new Map<string, CompanyPortabilitySkillManifestEntry[]>();
     for (const skill of source.manifest.skills) {
@@ -5231,6 +5266,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       collisionStrategy,
       selectedAgents,
       hostWorkspaceCommandPaths,
+      privilegePaths,
     };
   }
 
@@ -5257,6 +5293,9 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const plan = await buildPreview(input, options);
     if (plan.hostWorkspaceCommandPaths.length > 0) {
       throw forbidden(hostWorkspaceCommandImportMessage(plan.hostWorkspaceCommandPaths));
+    }
+    if (plan.privilegePaths.length > 0) {
+      throw forbidden(privilegeImportMessage(plan.privilegePaths));
     }
     if (plan.preview.errors.length > 0) {
       throw unprocessable(`Import preview has errors: ${plan.preview.errors.join("; ")}`);
