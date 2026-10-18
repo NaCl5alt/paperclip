@@ -17,6 +17,7 @@ import { agentsApi } from "../../api/agents";
 import { authApi } from "../../api/auth";
 import { executionWorkspacesApi } from "../../api/execution-workspaces";
 import { instanceSettingsApi } from "../../api/instanceSettings";
+import { goalsApi } from "../../api/goals";
 import { issuesApi } from "../../api/issues";
 import { useIssuePlanDocument } from "@/hooks/useIssuePlanDocument";
 import { useIssueDocuments } from "@/hooks/useIssueDocuments";
@@ -68,7 +69,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { IssuePropertiesPlansTab } from "./IssuePropertiesPlansTab";
 import { IssuePropertiesArtifactsTab } from "./IssuePropertiesArtifactsTab";
-import { User, ArrowUpRight, Plus, GitBranch, FolderOpen, HardDrive, Check, Clock, RotateCcw, Loader2, CheckCircle2, ArchiveRestore } from "lucide-react";
+import { User, ArrowUpRight, Plus, GitBranch, FolderOpen, HardDrive, Check, Clock, RotateCcw, Loader2, CheckCircle2, ArchiveRestore, Target } from "lucide-react";
 import { AgentIcon } from "../AgentIconPicker";
 import { InlineEntitySelector, type InlineEntityOption } from "../InlineEntitySelector";
 import {
@@ -287,6 +288,8 @@ export function IssueProperties({
   } | null>(null);
   const [projectOpen, setProjectOpen] = useState(false);
   const [projectSearch, setProjectSearch] = useState("");
+  const [goalOpen, setGoalOpen] = useState(false);
+  const [goalSearch, setGoalSearch] = useState("");
   const [blockedByOpen, setBlockedByOpen] = useState(false);
   const [blockedBySearch, setBlockedBySearch] = useState("");
   const [blockedByExpanded, setBlockedByExpanded] = useState(false);
@@ -341,6 +344,11 @@ export function IssueProperties({
   const { data: companyMembers } = useQuery({
     queryKey: queryKeys.access.companyUserDirectory(companyId!),
     queryFn: () => accessApi.listUserDirectory(companyId!),
+    enabled: !!companyId,
+  });
+  const { data: goals } = useQuery({
+    queryKey: queryKeys.goals.list(companyId!),
+    queryFn: () => goalsApi.list(companyId!),
     enabled: !!companyId,
   });
   const { data: projects } = useQuery({
@@ -1793,6 +1801,61 @@ export function IssueProperties({
     </>
   );
 
+  const goalTitle = (id: string | null) => {
+    if (!id) return "No goal";
+    const goal = goals?.find((g) => g.id === id);
+    return goal?.title ?? id.slice(0, 8);
+  };
+  const goalTrigger = issue.goalId ? (
+    <>
+      <Target className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+      <span className="text-sm break-words min-w-0">{goalTitle(issue.goalId)}</span>
+    </>
+  ) : (
+    <>
+      <Target className="h-3.5 w-3.5 text-muted-foreground" />
+      <span className="text-sm text-muted-foreground">No goal</span>
+    </>
+  );
+  const goalPickerOptions: Array<{ id: string; title: string }> = [
+    { id: "", title: "No goal" },
+    ...(goals ?? []).map((goal) => ({ id: goal.id, title: goal.title })),
+  ];
+  const goalContent = (
+    <>
+      <input
+        className="w-full px-2 py-1.5 text-xs bg-transparent outline-none border-b border-border mb-1 placeholder:text-muted-foreground/50"
+        placeholder="Search goals..."
+        value={goalSearch}
+        onChange={(e) => setGoalSearch(e.target.value)}
+        autoFocus={!inline}
+      />
+      <div className="max-h-48 overflow-y-auto overscroll-contain">
+        {goalPickerOptions
+          .filter((option) => {
+            if (!goalSearch.trim()) return true;
+            return option.title.toLowerCase().includes(goalSearch.toLowerCase());
+          })
+          .map((option) => (
+            <button
+              key={option.id || "__none__"}
+              className={cn(
+                "flex items-center gap-2 w-full px-2 py-1.5 text-xs rounded hover:bg-accent/50 whitespace-nowrap",
+                option.id === (issue.goalId ?? "") && "bg-accent",
+              )}
+              onClick={() => {
+                onUpdate({ goalId: option.id || null });
+                setGoalOpen(false);
+              }}
+            >
+              {option.id ? <Target className="shrink-0 h-3 w-3 text-muted-foreground" /> : null}
+              <span className="truncate">{option.title}</span>
+            </button>
+          ))}
+      </div>
+    </>
+  );
+
   const projectTrigger = issue.projectId ? (
     <>
       <span
@@ -2190,6 +2253,27 @@ export function IssueProperties({
           ) : undefined}
         >
           {projectContent}
+        </PropertyPicker>
+
+        <PropertyPicker
+          inline={inline}
+          label="Goal"
+          open={goalOpen}
+          onOpenChange={(open) => { setGoalOpen(open); if (!open) setGoalSearch(""); }}
+          triggerContent={goalTrigger}
+          triggerClassName="min-w-0 max-w-full"
+          popoverClassName="w-fit min-w-(--sz-11rem)"
+          extra={issue.goalId ? (
+            <Link
+              to={`/goals/${issue.goalId}`}
+              className="inline-flex items-center justify-center h-5 w-5 rounded hover:bg-accent/50 transition-colors text-muted-foreground hover:text-foreground"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <ArrowUpRight className="h-3 w-3" />
+            </Link>
+          ) : undefined}
+        >
+          {goalContent}
         </PropertyPicker>
       </PropertySection>
 
