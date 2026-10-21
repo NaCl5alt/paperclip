@@ -96,6 +96,11 @@ export function summarizeHeartbeatRunResultJson(
 // its own comment via the API. In that case `resultJson.summary` can be raw
 // inter-tool narration (assistantTexts concatenated by the adapter), which must
 // never be published verbatim to the board — see BRO-1507 / BRO-1516.
+// Length is no longer a withhold signal: claude_local / codex_local put the
+// final assistant message in `summary`, and long final replies (common in
+// Japanese) were being replaced by the placeholder. Upstream dropped the cap
+// in 25cf079e (#12591); only the narration-opener check remains.
+/** @deprecated no longer enforced; kept for import compatibility. */
 export const MAX_FALLBACK_COMMENT_CHARS = 1200;
 // Apostrophes are matched as a character class so both the straight (') and
 // curly (’) forms count — agents emit either. Openers are narration phrases a
@@ -120,7 +125,7 @@ export function buildHeartbeatRunIssueComment(
     return null;
   }
 
-  if (text.length > MAX_FALLBACK_COMMENT_CHARS || NARRATION_OPENERS.test(text)) {
+  if (NARRATION_OPENERS.test(text)) {
     return FALLBACK_WITHHELD_COMMENT;
   }
 

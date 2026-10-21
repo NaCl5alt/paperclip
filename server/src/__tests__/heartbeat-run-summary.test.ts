@@ -100,10 +100,22 @@ describe("buildHeartbeatRunIssueComment", () => {
     }
   });
 
-  it("suppresses over-long fallback summaries even without a narration opener", () => {
-    const comment = buildHeartbeatRunIssueComment({ summary: "x".repeat(1201) });
+  it("posts long final summaries verbatim (no length cap)", () => {
+    const summary = "S" + "x".repeat(5000);
+    expect(buildHeartbeatRunIssueComment({ summary })).toBe(summary);
+  });
+
+  it("posts a long Japanese final reply instead of the withheld placeholder", () => {
+    const summary = "ご指摘の通りにしました。" + "変更点の説明。".repeat(250);
+    expect(summary.length).toBeGreaterThan(1200);
+    const comment = buildHeartbeatRunIssueComment({ summary, result: summary });
+    expect(comment).toBe(summary);
+    expect(comment).not.toContain("did not post a summary comment");
+  });
+
+  it("still withholds long narration that starts with a narration opener", () => {
+    const comment = buildHeartbeatRunIssueComment({ summary: "Let me check. " + "x".repeat(5000) });
     expect(comment).toContain("did not post a summary comment");
-    expect(comment).not.toContain("xxxx");
   });
 
   it("posts a clean, in-length summary with no narration opener normally", () => {
