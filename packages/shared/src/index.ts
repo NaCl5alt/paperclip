@@ -1531,6 +1531,10 @@ export {
   parseIssueReferenceHref,
   type IssueReferenceMatch,
 } from "./issue-references.js";
+export {
+  scanAttachmentReferences,
+  type AttachmentReferenceScan,
+} from "./attachment-references.js";
 
 export {
   anchorSnapshotToSelector,

@@ -9051,6 +9051,16 @@ export function issueService(db: Db) {
         .where(eq(issueAttachments.id, id))
         .then((rows) => rows[0] ?? null),
 
+    findMissingAttachmentIds: async (companyId: string, ids: string[]) => {
+      if (ids.length === 0) return [];
+      const rows = await db
+        .select({ id: issueAttachments.id })
+        .from(issueAttachments)
+        .where(and(eq(issueAttachments.companyId, companyId), inArray(issueAttachments.id, ids)));
+      const found = new Set(rows.map((row) => row.id));
+      return ids.filter((id) => !found.has(id));
+    },
+
     removeAttachment: async (id: string) =>
       db.transaction(async (tx) => {
         const existing = await tx

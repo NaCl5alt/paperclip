@@ -104,6 +104,7 @@ import {
   issueWriteDenialResponse,
   type IssueWriteDenialCode,
   type IssueWriteDenialContext,
+  scanAttachmentReferences,
 } from "@paperclipai/shared";
 import { trackAgentTaskCompleted } from "@paperclipai/shared/telemetry";
 import { getTelemetryClient } from "../telemetry.js";
@@ -5083,6 +5084,37 @@ export function issueRoutes(
     return false;
   }
 
+  // Agents build comment markdown in shell scripts. When a variable expands to the
+  // wrong value the comment stores a link such as `/api/attachments//content` that
+  // renders as nothing, and the agent never learns. Reject such comments so the
+  // agent can fix the link in the same run.
+  async function assertAgentCommentAttachmentLinksResolve(
+    req: Request,
+    res: Response,
+    companyId: string,
+    body: unknown,
+  ) {
+    if (req.actor.type !== "agent") return true;
+    if (typeof body !== "string" || !body.includes("/api/attachments/")) return true;
+    const scan = scanAttachmentReferences(body);
+    const missing = await svc.findMissingAttachmentIds(companyId, scan.attachmentIds);
+    const broken = [
+      ...scan.malformed.map((link) => ({ link, reason: "malformed" as const })),
+      ...missing.map((id) => ({ link: `/api/attachments/${id}/content`, reason: "not_found" as const })),
+    ];
+    if (broken.length === 0) return true;
+    res.status(422).json({
+      error: `Comment not saved: broken attachment link "${broken[0]!.link}" (${broken[0]!.reason})`,
+      code: "comment_attachment_link_invalid",
+      remediation:
+        "Use the contentPath from each attachment upload response verbatim, e.g. ![name](/api/attachments/<id>/content). " +
+        "zsh does not word-split unquoted variables, so `set -- $IDS` puts every id into $1 and leaves $2 empty; " +
+        "keep one variable per upload.",
+      details: { brokenLinks: broken },
+    });
+    return false;
+  }
+
   async function assertExplicitResumeIntentAllowed(
     req: Request,
     res: Response,
@@ -9429,6 +9461,7 @@ export function issueRoutes(
       ? issueWriteAuthorizationReason(req, await decideIssueAccess(req, existing, "issue:mutate"))
       : issueWriteAuthorizationReason(req, true);
     if (!(await assertCheapRecoveryIssueAssigneeProfileAllowed(req, res, existing, req.body))) return;
+    if (!(await assertAgentCommentAttachmentLinksResolve(req, res, existing.companyId, req.body.comment))) return;
 
     const actor = getActorInfo(req);
     const isClosed = isClosedIssueStatus(existing.status);
@@ -12240,6 +12273,7 @@ export function issueRoutes(
       presentation: req.body.presentation,
       metadata: req.body.metadata,
     })) return;
+    if (!(await assertAgentCommentAttachmentLinksResolve(req, res, issue.companyId, req.body.body))) return;
     const closedExecutionWorkspace = await getClosedIssueExecutionWorkspace(issue);
 
     const actor = getActorInfo(req);

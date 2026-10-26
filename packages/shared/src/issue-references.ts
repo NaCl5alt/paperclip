@@ -13,7 +13,7 @@ function preserveNewlinesAsWhitespace(value: string) {
   return value.replace(/[^\n]/g, " ");
 }
 
-function stripMarkdownCode(markdown: string): string {
+export function stripMarkdownCode(markdown: string): string {
   if (!markdown) return "";
 
   let output = "";
