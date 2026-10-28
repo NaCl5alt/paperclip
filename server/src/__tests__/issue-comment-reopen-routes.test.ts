@@ -2217,6 +2217,127 @@ describe.sequential("issue comment reopen routes", () => {
       expect(mockIssueService.addComment).not.toHaveBeenCalled();
     },
   );
+  // Terminal-verdict guard: a later run must not overwrite the verdict its own earlier run left on
+  // a done issue without reading it first. See services/terminal-verdict-guard.ts.
+  const priorRunVerdict = {
+    id: "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa",
+    createdAt: new Date("2026-08-09T00:47:00.000Z"),
+    createdByRunId: "run-0",
+    body: "B1 blocking: the sweeper terminal condition drops husks from the active predicate",
+  };
+
+  it("rejects a resume that has not superseded the prior run's comments on a done issue", async () => {
+    mockIssueService.getById.mockResolvedValue(makeIssue("done"));
+    mockDbSelectOrderBy.mockResolvedValue([priorRunVerdict]);
+
+    const res = await request(await installActor(createApp(), agentActor()))
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: "blocking ゼロ", resume: true });
+
+    expect(res.status).toBe(409);
+    expect(res.body.errorCode).toBe("resume_requires_prior_comment_supersede");
+    expect(res.body.details.requiredCommentIds).toEqual([priorRunVerdict.id]);
+    // The rejection inlines the verdict, so the acknowledgement cannot be produced blind.
+    expect(res.body.details.priorComments[0].excerpt).toContain("B1 blocking");
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+    expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+  });
+
+  it("rejects an unsuperseded resume through the PATCH comment path too", async () => {
+    mockIssueService.getById.mockResolvedValue(makeIssue("done"));
+    mockDbSelectOrderBy.mockResolvedValue([priorRunVerdict]);
+
+    const res = await request(await installActor(createApp(), agentActor()))
+      .patch("/api/issues/11111111-1111-4111-8111-111111111111")
+      .send({ comment: "blocking ゼロ", resume: true });
+
+    expect(res.status).toBe(409);
+    expect(res.body.errorCode).toBe("resume_requires_prior_comment_supersede");
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+  });
+
+  it("allows the resume once the prior run's comments are explicitly superseded", async () => {
+    mockIssueService.getById.mockResolvedValue(makeIssue("done"));
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...makeIssue("done"),
+      ...patch,
+    }));
+    mockDbSelectOrderBy.mockResolvedValue([priorRunVerdict]);
+
+    const res = await request(await installActor(createApp(), agentActor()))
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({
+        body: "B1 は修正済みのため supersede する",
+        resume: true,
+        supersedesCommentIds: [priorRunVerdict.id],
+      });
+
+    expect(res.status).toBe(201);
+    expect(mockIssueService.update).toHaveBeenCalledWith(
+      "11111111-1111-4111-8111-111111111111",
+      { status: "todo" },
+    );
+    expect(mockLogActivity).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        action: "issue.prior_verdict_superseded",
+        details: expect.objectContaining({ supersededCommentIds: [priorRunVerdict.id] }),
+      }),
+    );
+  });
+
+  it("does not require supersede for comments the acting run wrote itself", async () => {
+    mockIssueService.getById.mockResolvedValue(makeIssue("done"));
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...makeIssue("done"),
+      ...patch,
+    }));
+    // agentActor() runs as run-1.
+    mockDbSelectOrderBy.mockResolvedValue([{ ...priorRunVerdict, createdByRunId: "run-1" }]);
+
+    const res = await request(await installActor(createApp(), agentActor()))
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: "same-run follow-up", resume: true });
+
+    expect(res.status).toBe(201);
+    expect(mockLogActivity).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ action: "issue.prior_verdict_superseded" }),
+    );
+  });
+
+  it("guards a direct status PATCH out of done, which is resume by another name", async () => {
+    mockIssueService.getById.mockResolvedValue(makeIssue("done"));
+    mockDbSelectOrderBy.mockResolvedValue([priorRunVerdict]);
+
+    const res = await request(await installActor(createApp(), agentActor()))
+      .patch("/api/issues/11111111-1111-4111-8111-111111111111")
+      .send({ status: "in_progress", comment: "re-reviewing from scratch" });
+
+    expect(res.status).toBe(409);
+    expect(res.body.errorCode).toBe("resume_requires_prior_comment_supersede");
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+  });
+
+  it("does not guard resumes of issues that are not done", async () => {
+    mockIssueService.getById.mockResolvedValue(makeIssue("blocked"));
+    mockIssueService.getDependencyReadiness.mockResolvedValue({
+      unresolvedBlockerCount: 0,
+      unresolvedBlockerIssueIds: [],
+    });
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...makeIssue("blocked"),
+      ...patch,
+    }));
+    mockDbSelectOrderBy.mockResolvedValue([priorRunVerdict]);
+
+    const res = await request(await installActor(createApp(), agentActor()))
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: "resume the blocked work", resume: true });
+
+    expect(res.status).toBe(201);
+  });
 
   it("rejects explicit resume intent under an active pause hold", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue("done"));

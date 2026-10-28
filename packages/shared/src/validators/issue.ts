@@ -593,6 +593,12 @@ export const createIssueLabelSchema = z.object({
 
 export type CreateIssueLabel = z.infer<typeof createIssueLabelSchema>;
 
+/**
+ * Prior comments the caller has read and is explicitly superseding when resuming a `done` issue.
+ * See the terminal-verdict guard on the server for why a resume can require this.
+ */
+export const supersedesCommentIdsSchema = z.array(z.string().uuid()).max(50);
+
 export const updateIssueSchema = objectWithoutDefaults(
   createIssueBaseSchema.omit({
     createdByUserId: true,
@@ -608,6 +614,7 @@ export const updateIssueSchema = objectWithoutDefaults(
   reviewRequest: issueReviewRequestSchema.optional().nullable(),
   reopen: z.boolean().optional(),
   resume: z.boolean().optional(),
+  supersedesCommentIds: supersedesCommentIdsSchema.optional(),
   interrupt: z.boolean().optional(),
   hiddenAt: z.string().datetime().nullable().optional(),
 });
@@ -733,6 +740,7 @@ export const addIssueCommentSchema = z.object({
   metadata: issueCommentMetadataSchema.nullable().optional(),
   reopen: z.boolean().optional(),
   resume: z.boolean().optional(),
+  supersedesCommentIds: supersedesCommentIdsSchema.optional(),
   interrupt: z.boolean().optional(),
 });
 

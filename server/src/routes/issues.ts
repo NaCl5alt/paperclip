@@ -237,6 +237,11 @@ import {
   resolveCoreTrustPreset,
   type TrustPresetResolution,
 } from "../services/trust-preset-resolver.js";
+import {
+  TERMINAL_VERDICT_GUARD_ERROR_CODE,
+  evaluateTerminalVerdictGuard,
+  isTerminalVerdictGuardedStatus,
+} from "../services/terminal-verdict-guard.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { deliverAgentUnblockNotification } from "../services/routable-blocked.js";
 import {
@@ -501,6 +506,11 @@ const ISSUE_WORKSPACE_AUDIT_FIELDS = new Set([
   "executionWorkspacePreference",
   "executionWorkspaceSettings",
 ]);
+
+function readCommentIdList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((entry): entry is string => typeof entry === "string" && entry.length > 0);
+}
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
@@ -5115,6 +5125,86 @@ export function issueRoutes(
     return false;
   }
 
+  /**
+   * Terminal-verdict guard: an agent resuming a `done` issue must explicitly supersede the comments
+   * its own previous run left there. Checkout is a liveness lock and is already released by the
+   * time a later run resumes, so without this the later run can overwrite its own earlier verdict
+   * without ever reading it. The rejection inlines the unacknowledged comments, which makes the
+   * required acknowledgement impossible to produce without receiving their text.
+   */
+  async function assertPriorSelfVerdictSuperseded(
+    req: Request,
+    res: Response,
+    issue: { id: string; companyId: string; status: string },
+    actorAgentId: string,
+  ) {
+    if (!isTerminalVerdictGuardedStatus(issue.status)) return true;
+
+    const actorRunId = req.actor.type === "agent" ? (req.actor.runId ?? null) : null;
+    const selfComments = await db
+      .select({
+        id: issueComments.id,
+        createdAt: issueComments.createdAt,
+        createdByRunId: issueComments.createdByRunId,
+        body: issueComments.body,
+      })
+      .from(issueComments)
+      .where(
+        and(
+          eq(issueComments.issueId, issue.id),
+          eq(issueComments.companyId, issue.companyId),
+          eq(issueComments.authorAgentId, actorAgentId),
+          isNull(issueComments.deletedAt),
+        ),
+      )
+      .orderBy(desc(issueComments.createdAt));
+
+    const decision = evaluateTerminalVerdictGuard({
+      issueStatus: issue.status,
+      actorType: "agent",
+      actorRunId,
+      selfComments,
+      supersedesCommentIds: readCommentIdList(req.body?.supersedesCommentIds),
+    });
+
+    if (decision.allowed) {
+      if (decision.acknowledgedCommentIds.length > 0) {
+        const actor = getActorInfo(req);
+        await logActivity(db, {
+          companyId: issue.companyId,
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          runId: actor.runId,
+          action: "issue.prior_verdict_superseded",
+          entityType: "issue",
+          entityId: issue.id,
+          details: {
+            issueId: issue.id,
+            supersededCommentIds: decision.acknowledgedCommentIds,
+          },
+        });
+      }
+      return true;
+    }
+
+    res.status(409).json({
+      error:
+        "Resuming a done issue requires explicitly superseding the comments your previous run left on it",
+      errorCode: TERMINAL_VERDICT_GUARD_ERROR_CODE,
+      details: {
+        issueId: issue.id,
+        status: issue.status,
+        remediation:
+          "Read the prior comments inlined below. If you still intend to resume, re-send the same request with supersedesCommentIds listing every id in requiredCommentIds, and address each prior finding explicitly instead of silently replacing it.",
+        requiredCommentIds: decision.requiredCommentIds,
+        unacknowledgedCommentIds: decision.unacknowledgedCommentIds,
+        priorComments: decision.inlinedComments,
+      },
+    });
+    return false;
+  }
+
   async function assertExplicitResumeIntentAllowed(
     req: Request,
     res: Response,
@@ -5187,12 +5277,16 @@ export function issueRoutes(
       });
       return false;
     }
-    if (issue.assigneeAgentId === actorAgentId) return true;
+    if (issue.assigneeAgentId === actorAgentId) {
+      return await assertPriorSelfVerdictSuperseded(req, res, issue, actorAgentId);
+    }
     if (await hasActiveCheckoutManagementOverride(actorAgentId, issue.companyId, issue.assigneeAgentId)) {
-      return true;
+      return await assertPriorSelfVerdictSuperseded(req, res, issue, actorAgentId);
     }
     const boundaryDecision = await decideIssueAccess(req, issue, "issue:mutate");
-    if (isDefaultOpenIssueWriteDecision(boundaryDecision)) return true;
+    if (isDefaultOpenIssueWriteDecision(boundaryDecision)) {
+      return await assertPriorSelfVerdictSuperseded(req, res, issue, actorAgentId);
+    }
 
     res.status(403).json({
       error: "Agent cannot request follow-up for another agent's issue",
@@ -9482,6 +9576,7 @@ export function issueRoutes(
       reviewRequest,
       reopen: reopenRequested,
       resume: resumeRequested,
+      supersedesCommentIds: _supersedesCommentIds,
       interrupt: interruptRequested,
       hiddenAt: hiddenAtRaw,
       onBehalfOfUserId: _requestedOnBehalfOfUserId,
