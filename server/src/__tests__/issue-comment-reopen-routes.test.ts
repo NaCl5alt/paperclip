@@ -2320,6 +2320,65 @@ describe.sequential("issue comment reopen routes", () => {
     expect(mockIssueService.update).not.toHaveBeenCalled();
   });
 
+  // N3 (orch-platform ruling): a routine hub that went done is resumed by its own agent only through
+  // the same two-step. The 409 inlines the prior comment, so one resend with supersedesCommentIds
+  // passes. No hub-identity exemption exists on purpose; routine fires revive hubs on a system path
+  // (services/routines.ts issueSvc.create) that never reaches assertExplicitResumeIntentAllowed.
+  it("lets a done routine hub's own agent resume via 409 then a supersedes resend (N3)", async () => {
+    const hub = { ...makeIssue("done"), originKind: "routine_execution", originId: "routine-1" };
+    mockIssueService.getById.mockResolvedValue(hub);
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...hub,
+      ...patch,
+    }));
+    mockDbSelectOrderBy.mockResolvedValue([priorRunVerdict]);
+    const url = "/api/issues/11111111-1111-4111-8111-111111111111/comments";
+
+    const first = await request(await installActor(createApp(), agentActor()))
+      .post(url)
+      .send({ body: "hub follow-up", resume: true });
+    expect(first.status).toBe(409);
+    expect(first.body.errorCode).toBe("resume_requires_prior_comment_supersede");
+    expect(first.body.details.priorComments[0].excerpt).toContain("B1 blocking");
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+
+    const second = await request(await installActor(createApp(), agentActor()))
+      .post(url)
+      .send({
+        body: "hub follow-up (B1 acknowledged)",
+        resume: true,
+        supersedesCommentIds: first.body.details.requiredCommentIds,
+      });
+    expect(second.status).toBe(201);
+    expect(mockIssueService.update).toHaveBeenCalledWith(hub.id, { status: "todo" });
+  });
+
+  it.each(["todo", "in_progress"])(
+    "guards a direct done -> %s status PATCH without supersede and passes with it",
+    async (target) => {
+      mockIssueService.getById.mockResolvedValue(makeIssue("done"));
+      mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+        ...makeIssue("done"),
+        ...patch,
+      }));
+      mockDbSelectOrderBy.mockResolvedValue([priorRunVerdict]);
+      const url = "/api/issues/11111111-1111-4111-8111-111111111111";
+
+      const blocked = await request(await installActor(createApp(), agentActor()))
+        .patch(url)
+        .send({ status: target, comment: "reopen" });
+      expect(blocked.status).toBe(409);
+      expect(blocked.body.errorCode).toBe("resume_requires_prior_comment_supersede");
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+
+      const allowed = await request(await installActor(createApp(), agentActor()))
+        .patch(url)
+        .send({ status: target, comment: "reopen", supersedesCommentIds: [priorRunVerdict.id] });
+      expect(allowed.status).toBe(200);
+      expect(mockIssueService.update).toHaveBeenCalled();
+    },
+  );
+
   it("does not guard resumes of issues that are not done", async () => {
     mockIssueService.getById.mockResolvedValue(makeIssue("blocked"));
     mockIssueService.getDependencyReadiness.mockResolvedValue({
