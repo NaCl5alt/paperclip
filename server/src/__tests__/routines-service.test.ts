@@ -2723,4 +2723,177 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
 
     expect(run).toMatchObject({ source: "webhook", status: "issue_created" });
   });
+
+  describe("date-fixed one-shot auto-archive", () => {
+    async function armTriggerPastDue(svc: ReturnType<typeof routineService>, routineId: string, cronExpression: string, kind: "schedule" | "webhook" = "schedule") {
+      const triggerInput = kind === "schedule"
+        ? { kind: "schedule" as const, cronExpression, timezone: "UTC" }
+        : { kind: "webhook" as const, signingMode: "none" as const };
+      const { trigger } = await svc.createTrigger(routineId, triggerInput, {});
+      if (kind === "schedule") {
+        await db.update(routineTriggers).set({ nextRunAt: new Date("2020-01-01T00:00:00.000Z") }).where(eq(routineTriggers.id, trigger.id));
+      }
+      return trigger;
+    }
+
+    it("archives a date-fixed one-shot routine after it fires", async () => {
+      const { companyId, routine, svc } = await seedFixture();
+      await armTriggerPastDue(svc, routine.id, "0 9 10 10 *");
+
+      expect(await svc.tickScheduledTriggers(new Date())).toEqual({ triggered: 1 });
+
+      const after = await db.select().from(routines).where(eq(routines.id, routine.id)).then((rows) => rows[0]);
+      expect(after?.status).toBe("archived");
+      const runs = await db.select().from(routineRuns).where(eq(routineRuns.routineId, routine.id));
+      expect(runs.filter((run) => run.status === "issue_created")).toHaveLength(1);
+      const logs = await db.select().from(activityLog).where(eq(activityLog.entityId, routine.id));
+      expect(logs.some((log) => log.action === "routine.auto_archived_one_shot")).toBe(true);
+      expect(logs.find((log) => log.action === "routine.auto_archived_one_shot")?.companyId).toBe(companyId);
+    });
+
+    it("does NOT archive a monthly routine when it fires", async () => {
+      const { routine, svc } = await seedFixture();
+      await armTriggerPastDue(svc, routine.id, "0 9 1 * *");
+
+      expect(await svc.tickScheduledTriggers(new Date())).toEqual({ triggered: 1 });
+
+      const after = await db.select().from(routines).where(eq(routines.id, routine.id)).then((rows) => rows[0]);
+      expect(after?.status).toBe("active");
+    });
+
+    it("does NOT archive a multi-month (quarterly) routine", async () => {
+      const { routine, svc } = await seedFixture();
+      await armTriggerPastDue(svc, routine.id, "0 9 15 2,5,8,11 *");
+
+      expect(await svc.tickScheduledTriggers(new Date())).toEqual({ triggered: 1 });
+
+      const after = await db.select().from(routines).where(eq(routines.id, routine.id)).then((rows) => rows[0]);
+      expect(after?.status).toBe("active");
+    });
+
+    it("does NOT archive when a webhook trigger coexists with a date-fixed schedule", async () => {
+      const { routine, svc } = await seedFixture();
+      await armTriggerPastDue(svc, routine.id, "0 9 10 10 *");
+      await armTriggerPastDue(svc, routine.id, "", "webhook");
+
+      expect(await svc.tickScheduledTriggers(new Date())).toEqual({ triggered: 1 });
+
+      const after = await db.select().from(routines).where(eq(routines.id, routine.id)).then((rows) => rows[0]);
+      expect(after?.status).toBe("active");
+    });
+
+    it("archives once when a routine has two date-fixed schedule triggers both due", async () => {
+      const { routine, svc } = await seedFixture();
+      await armTriggerPastDue(svc, routine.id, "0 9 10 10 *");
+      await armTriggerPastDue(svc, routine.id, "0 9 20 11 *");
+
+      const result = await svc.tickScheduledTriggers(new Date());
+      expect(result.triggered).toBeGreaterThanOrEqual(1);
+
+      const after = await db.select().from(routines).where(eq(routines.id, routine.id)).then((rows) => rows[0]);
+      expect(after?.status).toBe("archived");
+      const logs = await db.select().from(activityLog).where(eq(activityLog.entityId, routine.id));
+      expect(logs.filter((log) => log.action === "routine.auto_archived_one_shot")).toHaveLength(1);
+    });
+  });
+
+  describe("company active-routine cap", () => {
+    const activeRoutineInput = (projectId: string, agentId: string, title: string) => ({
+      projectId,
+      goalId: null,
+      parentIssueId: null,
+      title,
+      description: null,
+      assigneeAgentId: agentId,
+      priority: "medium" as const,
+      status: "active" as const,
+      concurrencyPolicy: "coalesce_if_active" as const,
+      catchUpPolicy: "skip_missed" as const,
+    });
+
+    it("allows create when the company has no cap configured", async () => {
+      const { companyId, agentId, projectId, svc } = await seedFixture();
+      // cap is null by default; seedFixture already made 1 active routine.
+      const created = await svc.create(companyId, activeRoutineInput(projectId, agentId, "second"), {});
+      expect(created.status).toBe("active");
+    });
+
+    it("rejects create with 409 when the active cap is reached", async () => {
+      const { companyId, agentId, projectId, svc } = await seedFixture();
+      // seedFixture created 1 active routine; set the cap to exactly 1.
+      await db.update(companies).set({ routineActiveCap: 1 }).where(eq(companies.id, companyId));
+
+      await expect(svc.create(companyId, activeRoutineInput(projectId, agentId, "overflow"), {})).rejects.toMatchObject({
+        status: 409,
+        details: { code: "routine_active_cap_reached", activeCount: 1, cap: 1 },
+      });
+      const count = await db.select().from(routines).where(eq(routines.companyId, companyId));
+      expect(count.filter((r) => r.status === "active")).toHaveLength(1);
+    });
+
+    it("allows create at the cap when replacesRoutineId archives an active routine", async () => {
+      const { companyId, agentId, projectId, routine, svc } = await seedFixture();
+      await db.update(companies).set({ routineActiveCap: 1 }).where(eq(companies.id, companyId));
+
+      const created = await svc.create(
+        companyId,
+        { ...activeRoutineInput(projectId, agentId, "replacement"), replacesRoutineId: routine.id },
+        {},
+      );
+      expect(created.status).toBe("active");
+      const replaced = await db.select().from(routines).where(eq(routines.id, routine.id)).then((rows) => rows[0]);
+      expect(replaced?.status).toBe("archived");
+      const active = (await db.select().from(routines).where(eq(routines.companyId, companyId))).filter((r) => r.status === "active");
+      expect(active).toHaveLength(1);
+      expect(active[0]?.id).toBe(created.id);
+    });
+
+    it("rejects replacesRoutineId that is not an active routine", async () => {
+      const { companyId, agentId, projectId, routine, svc } = await seedFixture();
+      await db.update(companies).set({ routineActiveCap: 1 }).where(eq(companies.id, companyId));
+      await db.update(routines).set({ status: "archived" }).where(eq(routines.id, routine.id));
+      // Now 0 active; create would be allowed anyway, but an invalid replaces must still error.
+      await db.update(companies).set({ routineActiveCap: 0 }).where(eq(companies.id, companyId));
+
+      await expect(svc.create(
+        companyId,
+        { ...activeRoutineInput(projectId, agentId, "x"), replacesRoutineId: routine.id },
+        {},
+      )).rejects.toMatchObject({ status: 409 });
+    });
+
+    it("does not consume the cap for a non-active (paused) create", async () => {
+      const { companyId, agentId, projectId, svc } = await seedFixture();
+      await db.update(companies).set({ routineActiveCap: 1 }).where(eq(companies.id, companyId));
+      // No assignee -> normalizes to paused, so it never consumes an active slot.
+      const created = await svc.create(
+        companyId,
+        { ...activeRoutineInput(projectId, agentId, "paused"), assigneeAgentId: null, status: "paused" },
+        {},
+      );
+      expect(created.status).toBe("paused");
+    });
+
+    it("rejects activating an archived routine at the cap, and allows it with replacesRoutineId", async () => {
+      const { companyId, agentId, projectId, routine, svc } = await seedFixture();
+      // Add a second active routine, then set cap to 2 (full).
+      const second = await svc.create(companyId, activeRoutineInput(projectId, agentId, "second"), {});
+      const archived = await svc.create(companyId, activeRoutineInput(projectId, agentId, "to-activate"), {});
+      await db.update(routines).set({ status: "archived" }).where(eq(routines.id, archived.id));
+      await db.update(companies).set({ routineActiveCap: 2 }).where(eq(companies.id, companyId));
+
+      await expect(svc.update(archived.id, { status: "active" }, {})).rejects.toMatchObject({
+        status: 409,
+        details: { code: "routine_active_cap_reached" },
+      });
+
+      const reactivated = await svc.update(archived.id, { status: "active", replacesRoutineId: second.id }, {});
+      expect(reactivated?.status).toBe("active");
+      const secondAfter = await db.select().from(routines).where(eq(routines.id, second.id)).then((rows) => rows[0]);
+      expect(secondAfter?.status).toBe("archived");
+      // routine (1st) + reactivated = 2 active, within cap.
+      const active = (await db.select().from(routines).where(eq(routines.companyId, companyId))).filter((r) => r.status === "active");
+      expect(active.map((r) => r.id).sort()).toEqual([routine.id, archived.id].sort());
+    });
+  });
 });

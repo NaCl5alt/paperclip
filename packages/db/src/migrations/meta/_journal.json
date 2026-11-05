@@ -1639,6 +1639,13 @@
       "when": 1788900400000,
       "tag": "0250_shared_workspace_claims",
       "breakpoints": true
+    },
+    {
+      "idx": 251,
+      "version": "7",
+      "when": 1788900500000,
+      "tag": "0251_company_routine_active_cap",
+      "breakpoints": true
     }
   ]
 }

@@ -14,6 +14,9 @@ export const companies = pgTable(
     issueCounter: integer("issue_counter").notNull().default(0),
     budgetMonthlyCents: integer("budget_monthly_cents").notNull().default(0),
     spentMonthlyCents: integer("spent_monthly_cents").notNull().default(0),
+    // Max number of `active` routines allowed in the company. `null` = unlimited.
+    // Enforced on routine create and on status->active PATCH (409 when exceeded).
+    routineActiveCap: integer("routine_active_cap"),
     defaultResponsibleUserId: text("default_responsible_user_id"),
     requireBoardApprovalForNewAgents: boolean("require_board_approval_for_new_agents")
       .notNull()

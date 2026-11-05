@@ -334,6 +334,42 @@ export function nextCronTickFromExpression(
   return nextCronTick(cron, after);
 }
 
+/**
+ * Decide whether a cron expression is "date-fixed" — i.e. it fires on one
+ * specific calendar date each year, making a routine built on it a true
+ * one-shot once it has fired (and been archived).
+ *
+ * A standard 5-field cron has no year field, so the only date-fixed shape
+ * representable here is a single day-of-month combined with a single month and
+ * an unrestricted day-of-week. The hour/minute fields are intentionally not
+ * constrained: `0 9,17 10 10 *` still fires only on October 10th.
+ *
+ * Returns `true` for date-fixed expressions such as `0 9 10 10 *`, and `false`
+ * for recurring ones such as `0 9 1 * *` (monthly) or `0 9 15 2,5,8,11 *`
+ * (quarterly). Invalid expressions return `false` (never fold what we cannot
+ * parse).
+ *
+ * Note on day-of-week: a restricted DOW (e.g. `0 9 10 10 1`) means "the 10th of
+ * October only when it is also a Monday", which does not fire every year, so it
+ * is deliberately NOT treated as date-fixed — the routine is left active.
+ *
+ * @param expression — A 5-field cron expression string.
+ */
+export function isDateFixedCron(expression: string): boolean {
+  let parsed: ParsedCron;
+  try {
+    parsed = parseCron(expression);
+  } catch {
+    return false;
+  }
+  const singleMonth = parsed.months.length === 1;
+  const singleDayOfMonth = parsed.daysOfMonth.length === 1;
+  // 7 values == every weekday == `*` (unrestricted). Anything narrower means the
+  // date only lands on some years, so it is not a reliable one-shot.
+  const unrestrictedDayOfWeek = parsed.daysOfWeek.length === 7;
+  return singleMonth && singleDayOfMonth && unrestrictedDayOfWeek;
+}
+
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------

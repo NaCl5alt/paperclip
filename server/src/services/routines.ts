@@ -66,7 +66,7 @@ import { assertAssignableAgent } from "./agent-assignability.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { secretService } from "./secrets.js";
 import { getSecretProvider } from "../secrets/provider-registry.js";
-import { parseCron, validateCron } from "./cron.js";
+import { isDateFixedCron, parseCron, validateCron } from "./cron.js";
 import { heartbeatService } from "./heartbeat.js";
 import {
   instanceSettingsService,
@@ -1255,6 +1255,99 @@ export function routineService(
     }
   }
 
+  /**
+   * Enforce the company's active-routine cap when a create/activate would add an
+   * active routine. If `replacesRoutineId` is supplied it is validated and
+   * archived atomically first (honored regardless of the cap), so a caller at the
+   * cap can proceed one-in-one-out. The cap is then checked against the resulting
+   * active count. `null` cap means unlimited. Must run inside the mutation's
+   * transaction so the archive and the create/activate are atomic.
+   *
+   * Authorization for archiving `replacesRoutineId` is enforced at the route
+   * layer with the same permission as a routine PATCH.
+   */
+  async function enforceCompanyActiveRoutineCap(
+    txDb: Db,
+    companyId: string,
+    input: {
+      willBeActive: boolean;
+      replacesRoutineId?: string | null;
+      excludeRoutineId?: string | null;
+    },
+  ): Promise<void> {
+    if (!input.willBeActive) return;
+
+    const replacesRoutineId = input.replacesRoutineId ?? null;
+    if (replacesRoutineId) {
+      if (input.excludeRoutineId && replacesRoutineId === input.excludeRoutineId) {
+        throw unprocessable("replacesRoutineId cannot reference the routine being activated");
+      }
+      const replaced = await txDb
+        .select({ id: routines.id, status: routines.status, companyId: routines.companyId })
+        .from(routines)
+        .where(eq(routines.id, replacesRoutineId))
+        .then((rows) => rows[0] ?? null);
+      if (!replaced || replaced.companyId !== companyId) {
+        throw unprocessable("replacesRoutineId must reference a routine in the same company");
+      }
+      if (replaced.status !== "active") {
+        throw conflict("replacesRoutineId must reference an active routine");
+      }
+      await txDb
+        .update(routines)
+        .set({ status: "archived", updatedAt: new Date() })
+        .where(and(eq(routines.id, replacesRoutineId), eq(routines.status, "active")));
+    }
+
+    const company = await txDb
+      .select({ cap: companies.routineActiveCap })
+      .from(companies)
+      .where(eq(companies.id, companyId))
+      .then((rows) => rows[0] ?? null);
+    const cap = company?.cap ?? null;
+    if (cap === null) return;
+
+    const activeRoutines = await txDb
+      .select({ id: routines.id })
+      .from(routines)
+      .where(and(eq(routines.companyId, companyId), eq(routines.status, "active")));
+    const activeCount = activeRoutines.length;
+    if (activeCount >= cap) {
+      throw conflict(
+        `Company active routine limit reached: ${activeCount} active, limit ${cap}. ` +
+          `To proceed, archive an existing active routine in the same request by passing ` +
+          `"replacesRoutineId" (the id of an active routine in this company you manage), ` +
+          `or archive one first with PATCH /api/routines/{id} {"status":"archived"}.`,
+        {
+          code: "routine_active_cap_reached",
+          activeCount,
+          cap,
+          remediation:
+            "Pass replacesRoutineId (an active routine id in this company you manage) in the request body to archive it atomically and make room.",
+        },
+      );
+    }
+  }
+
+  /**
+   * A routine is a "date-fixed one-shot" when it has at least one trigger and
+   * every one of its triggers is a date-fixed schedule (see {@link isDateFixedCron}).
+   * Any webhook/api trigger, or any schedule trigger with a recurring (monthly /
+   * multi-month / weekly) cron, makes it reusable and therefore NOT a one-shot.
+   */
+  async function routineIsDateFixedOneShot(routineId: string): Promise<boolean> {
+    const triggers = await db
+      .select({ kind: routineTriggers.kind, cronExpression: routineTriggers.cronExpression })
+      .from(routineTriggers)
+      .where(eq(routineTriggers.routineId, routineId));
+    if (triggers.length === 0) return false;
+    for (const trigger of triggers) {
+      if (trigger.kind !== "schedule") return false;
+      if (!trigger.cronExpression || !isDateFixedCron(trigger.cronExpression)) return false;
+    }
+    return true;
+  }
+
   async function getAutomaticRoutineDispatchEligibility(
     routine: typeof routines.$inferSelect,
     activation?: WorktreeRunExecutionActivationState,
@@ -2188,6 +2281,10 @@ export function routineService(
       }
       const createdRoutine = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
+        await enforceCompanyActiveRoutineCap(txDb, companyId, {
+          willBeActive: status === "active",
+          replacesRoutineId: input.replacesRoutineId ?? null,
+        });
         const [created] = await txDb
           .insert(routines)
           .values({
@@ -2304,6 +2401,12 @@ export function routineService(
             currentRevisionId: locked.latestRevisionId,
           });
         }
+
+        await enforceCompanyActiveRoutineCap(txDb, locked.companyId, {
+          willBeActive: locked.status !== "active" && nextStatus === "active",
+          replacesRoutineId: patch.replacesRoutineId ?? null,
+          excludeRoutineId: locked.id,
+        });
 
         const candidate: RoutineRow = {
           ...locked,
@@ -3074,6 +3177,7 @@ export function routineService(
         .orderBy(asc(routineTriggers.nextRunAt), asc(routineTriggers.createdAt));
 
       let triggered = 0;
+      const archivedOneShotRoutineIds = new Set<string>();
       for (const row of due) {
         if (!row.trigger.nextRunAt || !row.trigger.cronExpression || !row.trigger.timezone) continue;
 
@@ -3159,6 +3263,48 @@ export function routineService(
             nextRunAtOverride: claimedNextRunAt,
           });
           triggered += 1;
+        }
+
+        // Auto-retire date-fixed one-shot routines: once a dated routine has
+        // fired and enqueued its run, archive it so it does not silently re-arm a
+        // year later (a schedule trigger otherwise advances next_run_at by one
+        // period). Only routines whose every trigger is a date-fixed schedule are
+        // folded; monthly / multi-month crons and webhook/api triggers are left
+        // active.
+        if (
+          !archivedOneShotRoutineIds.has(row.routine.id) &&
+          (await routineIsDateFixedOneShot(row.routine.id))
+        ) {
+          const archived = await db
+            .update(routines)
+            .set({ status: "archived", updatedAt: new Date() })
+            .where(and(eq(routines.id, row.routine.id), eq(routines.status, "active")))
+            .returning({ id: routines.id })
+            .then((rows) => rows[0] ?? null);
+          if (archived) {
+            archivedOneShotRoutineIds.add(row.routine.id);
+            try {
+              await logActivity(db, {
+                companyId: row.routine.companyId,
+                actorType: "system",
+                actorId: "routine-scheduler",
+                action: "routine.auto_archived_one_shot",
+                entityType: "routine",
+                entityId: row.routine.id,
+                details: {
+                  triggerId: row.trigger.id,
+                  cronExpression: row.trigger.cronExpression,
+                  timezone: row.trigger.timezone,
+                  reason: "date_fixed_one_shot_fired",
+                },
+              });
+            } catch (err) {
+              logger.warn(
+                { err, routineId: row.routine.id },
+                "failed to log one-shot routine auto-archive",
+              );
+            }
+          }
         }
       }
 

@@ -78,6 +78,11 @@ export const createRoutineSchema = z.object({
   activityGateScope: z.enum(ROUTINE_ACTIVITY_GATE_SCOPES).optional(),
   variables: z.array(routineVariableSchema).optional().default([]),
   env: envConfigSchema.optional().nullable(),
+  // Transient control field (not persisted): when creating/activating a routine
+  // would exceed the company's active-routine cap, archive this active routine in
+  // the same transaction to make room ("one in, one out"). Must be an active
+  // routine in the same company the caller is allowed to manage.
+  replacesRoutineId: z.string().guid().optional().nullable(),
 });
 
 export type CreateRoutine = z.infer<typeof createRoutineSchema>;

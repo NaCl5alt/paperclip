@@ -158,6 +158,16 @@ export function routineRoutes(
     const companyId = req.params.companyId as string;
     await assertBoardCanAssignTasks(req, companyId);
     assertCanManageCompanyRoutine(req, companyId, req.body.assigneeAgentId);
+    if (req.body.replacesRoutineId) {
+      // Archiving the replaced routine requires the same permission as a routine
+      // PATCH (assignee-only for agents; board allowed). assertCanManageExistingRoutine
+      // throws 403 when the actor may not manage it.
+      const replaced = await assertCanManageExistingRoutine(req, req.body.replacesRoutineId);
+      if (!replaced) {
+        res.status(404).json({ error: "replacesRoutineId routine not found" });
+        return;
+      }
+    }
     const created = await svc.create(companyId, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
@@ -385,6 +395,14 @@ export function routineRoutes(
       req.body.assigneeAgentId !== req.actor.agentId
     ) {
       throw forbidden("Agents can only assign routines to themselves");
+    }
+    if (req.body.replacesRoutineId) {
+      // Same permission as a routine PATCH on the routine being archived.
+      const replaced = await assertCanManageExistingRoutine(req, req.body.replacesRoutineId);
+      if (!replaced) {
+        res.status(404).json({ error: "replacesRoutineId routine not found" });
+        return;
+      }
     }
     const updated = await svc.update(routine.id, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,

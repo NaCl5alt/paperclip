@@ -1,0 +1,1 @@
+ALTER TABLE "companies" ADD COLUMN "routine_active_cap" integer;
