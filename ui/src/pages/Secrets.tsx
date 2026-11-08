@@ -708,7 +708,7 @@ export function Secrets() {
     providerConfigId: "",
   });
   const [createError, setCreateError] = useState<unknown>(null);
-  const [rotateOpen, setRotateOpen] = useState(false);
+  const [rotateSecretId, setRotateSecretId] = useState<string | null>(null);
   const [rotateMode, setRotateMode] = useState<RotateMode>("value");
   const [rotateValue, setRotateValue] = useState("");
   const [rotateExternalRef, setRotateExternalRef] = useState("");
@@ -826,6 +826,11 @@ export function Secrets() {
     () => secrets.find((secret) => secret.id === usageDialogSecretId) ?? null,
     [secrets, usageDialogSecretId],
   );
+  // The update dialog keeps its own target so it never depends on the detail sheet's ?secret= selection.
+  const rotateSecret = useMemo(
+    () => secrets.find((secret) => secret.id === rotateSecretId) ?? null,
+    [secrets, rotateSecretId],
+  );
   const selectedCreateProvider = useMemo(
     () => providers.find((provider) => provider.id === createForm.provider) ?? null,
     [providers, createForm.provider],
@@ -839,8 +844,8 @@ export function Secrets() {
     [createForm.providerConfigId, providerConfigs],
   );
   const selectedRotateProviderConfigs = useMemo(
-    () => providerConfigs.filter((config) => config.provider === selectedSecret?.provider),
-    [providerConfigs, selectedSecret?.provider],
+    () => providerConfigs.filter((config) => config.provider === rotateSecret?.provider),
+    [providerConfigs, rotateSecret?.provider],
   );
   const selectedRotateProviderConfig = useMemo(
     () => providerConfigs.find((config) => config.id === rotateProviderConfigId) ?? null,
@@ -1152,21 +1157,21 @@ export function Secrets() {
 
   const rotateMutation = useMutation({
     mutationFn: () => {
-      if (!selectedSecret) throw new Error("Select a secret first");
-      if (selectedSecret.managedMode === "external_reference" && rotateMode === "reference") {
-        return secretsApi.rotate(selectedSecret.id, {
-          externalRef: rotateExternalRef.trim() || selectedSecret.externalRef || undefined,
+      if (!rotateSecret) throw new Error("Select a secret first");
+      if (rotateSecret.managedMode === "external_reference" && rotateMode === "reference") {
+        return secretsApi.rotate(rotateSecret.id, {
+          externalRef: rotateExternalRef.trim() || rotateSecret.externalRef || undefined,
           providerConfigId: rotateProviderConfigId || null,
         });
       }
-      return secretsApi.rotate(selectedSecret.id, {
+      return secretsApi.rotate(rotateSecret.id, {
         value: rotateValue,
         providerConfigId: rotateProviderConfigId || null,
       });
     },
     onSuccess: (updated) => {
       pushToast({ title: "Rotated", body: `${updated.name} → v${updated.latestVersion}`, tone: "success" });
-      setRotateOpen(false);
+      setRotateSecretId(null);
       setRotateValue("");
       setRotateExternalRef("");
       setRotateProviderConfigId("");
@@ -1405,11 +1410,11 @@ export function Secrets() {
   }, [createForm.provider, createForm.providerConfigId, createOpen, providerConfigs]);
 
   useEffect(() => {
-    if (!rotateOpen || !selectedSecret) return;
+    if (!rotateSecret) return;
     setRotateProviderConfigId(
-      selectedSecret.providerConfigId ?? getDefaultProviderConfigId(providerConfigs, selectedSecret.provider),
+      rotateSecret.providerConfigId ?? getDefaultProviderConfigId(providerConfigs, rotateSecret.provider),
     );
-  }, [providerConfigs, rotateOpen, selectedSecret]);
+  }, [providerConfigs, rotateSecret]);
 
   function openCreateVault(provider: SecretProvider = "local_encrypted") {
     setEditingVault(null);
@@ -1474,8 +1479,9 @@ export function Secrets() {
   }
 
   function openRotateSecret(secret: CompanySecret) {
-    openCompanySecret(secret);
-    setRotateOpen(true);
+    // Open only the update dialog: opening the detail sheet as well stacks the sheet above the
+    // dialog (the URL update lands later in a transition), so pressing the field dismisses the sheet.
+    setRotateSecretId(secret.id);
     setRotateMode(
       secret.managedMode === "external_reference" && !secretSupportsExternalValueWrite(secret)
         ? "reference"
@@ -3064,23 +3070,28 @@ export function Secrets() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={rotateOpen} onOpenChange={setRotateOpen}>
+      <Dialog
+        open={Boolean(rotateSecret)}
+        onOpenChange={(open) => {
+          if (!open) setRotateSecretId(null);
+        }}
+      >
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>
-              {selectedSecret?.managedMode === "external_reference" && rotateMode === "reference"
+              {rotateSecret?.managedMode === "external_reference" && rotateMode === "reference"
                 ? "Update external reference"
                 : "Update secret value"}
             </DialogTitle>
             <DialogDescription>
-              {selectedSecret?.managedMode !== "external_reference"
+              {rotateSecret?.managedMode !== "external_reference"
                 ? "Creates a new provider-backed version. Consumers pinned to latest pick up the new value on the next run."
                 : rotateMode === "reference"
                   ? "Creates a new Paperclip metadata version that points at an existing provider secret. Paperclip does not write a new provider value."
                   : "Writes a new version of the referenced provider secret. The new value becomes current for every consumer of that secret, in and outside Paperclip."}
             </DialogDescription>
           </DialogHeader>
-          {selectedSecret && secretSupportsExternalValueWrite(selectedSecret) ? (
+          {rotateSecret && secretSupportsExternalValueWrite(rotateSecret) ? (
             <Tabs value={rotateMode} onValueChange={(value) => setRotateMode(value as RotateMode)}>
               <TabsList className="grid w-full grid-cols-2">
                 <TabsTrigger value="value">Write new value</TabsTrigger>
@@ -3116,14 +3127,14 @@ export function Secrets() {
               </p>
             )}
           </div>
-          {selectedSecret?.managedMode === "external_reference" && rotateMode === "reference" ? (
+          {rotateSecret?.managedMode === "external_reference" && rotateMode === "reference" ? (
             <div>
               <label className="text-xs font-medium" htmlFor="rotate-ref">External reference</label>
               <Input
                 id="rotate-ref"
                 value={rotateExternalRef}
                 onChange={(event) => setRotateExternalRef(event.target.value)}
-                placeholder={selectedSecret.externalRef ?? "Updated reference"}
+                placeholder={rotateSecret.externalRef ?? "Updated reference"}
                 className="font-mono text-xs"
               />
               <p className="mt-1 text-(length:--text-micro) text-muted-foreground">
@@ -3141,16 +3152,16 @@ export function Secrets() {
                 className="font-mono text-xs"
                 placeholder="Paste the new value"
               />
-              {selectedSecret?.managedMode === "external_reference" ? (
+              {rotateSecret?.managedMode === "external_reference" ? (
                 <p className="mt-1 text-(length:--text-micro) text-muted-foreground">
-                  Written to <code className="font-mono">{selectedSecret.externalRef}</code> in the provider.
+                  Written to <code className="font-mono">{rotateSecret.externalRef}</code> in the provider.
                 </p>
               ) : null}
             </div>
           )}
           {rotateError ? <p className="text-xs text-destructive">{rotateError}</p> : null}
           <DialogFooter>
-            <Button variant="outline" onClick={() => setRotateOpen(false)}>
+            <Button variant="outline" onClick={() => setRotateSecretId(null)}>
               Cancel
             </Button>
             <Button
@@ -3161,13 +3172,13 @@ export function Secrets() {
               disabled={
                 rotateMutation.isPending ||
                 Boolean(rotateProviderBlockReason) ||
-                (selectedSecret?.managedMode === "external_reference" && rotateMode === "reference"
-                  ? !rotateExternalRef.trim() && !selectedSecret?.externalRef
+                (rotateSecret?.managedMode === "external_reference" && rotateMode === "reference"
+                  ? !rotateExternalRef.trim() && !rotateSecret?.externalRef
                   : !rotateValue)
               }
             >
               {rotateMutation.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" /> : null}
-              {selectedSecret?.managedMode === "external_reference" && rotateMode === "reference"
+              {rotateSecret?.managedMode === "external_reference" && rotateMode === "reference"
                 ? "Update reference"
                 : "Update value"}
             </Button>

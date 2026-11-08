@@ -750,6 +750,144 @@ describe("Secrets page layout", () => {
     });
   });
 
+  async function openRowActionAndSelect(secretName: string, itemLabel: string) {
+    const actionsButton = container.querySelector(
+      `button[aria-label="Actions for ${secretName}"]`,
+    ) as HTMLButtonElement | null;
+    expect(actionsButton).not.toBeNull();
+    // Radix opens the menu on pointerdown; also clicking would toggle it closed again.
+    await act(async () => {
+      actionsButton!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+    });
+    await flushReact();
+    await waitForReact(
+      () => Array.from(document.body.querySelectorAll("[role='menuitem']")).some(
+        (item) => item.textContent?.trim() === itemLabel,
+      ),
+    );
+    const menuItem = Array.from(document.body.querySelectorAll("[role='menuitem']")).find(
+      (item) => item.textContent?.trim() === itemLabel,
+    ) as HTMLElement | undefined;
+    // Click outside the flushSync helper so React commits the discrete (sync) update before the
+    // router's startTransition update, the same order a real browser click produces.
+    menuItem?.click();
+    // Let the deferred transition commit too (a person takes far longer than this to reach the field).
+    for (let i = 0; i < 5; i += 1) await flushReact();
+  }
+
+  it("rotates the row's secret from the row actions menu even after interacting with the dialog", async () => {
+    mockSecretsApi.list.mockResolvedValue([makeCompanySecret()]);
+    mockSecretsApi.usage.mockResolvedValue({ secretId: "secret-openai", bindings: [] });
+    mockSecretsApi.accessEvents.mockResolvedValue([]);
+    mockSecretsApi.rotate.mockResolvedValue({ ...makeCompanySecret(), latestVersion: 2 });
+
+    const root = createRoot(container);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={["/company/settings/secrets"]}>
+          <QueryClientProvider client={queryClient}>
+            <Secrets />
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flushReact();
+    await flushReact();
+
+    await openRowActionAndSelect("OPENAI_API_KEY", "Update value");
+
+    // The row action opens only the update dialog, not the detail sheet on top of it.
+    const copyLinkButton = Array.from(document.body.querySelectorAll("button")).find(
+      (button) => button.textContent?.includes("Copy link"),
+    );
+    expect(copyLinkButton).toBeUndefined();
+    expect(document.body.textContent).toContain("Update secret value");
+
+    const valueTextarea = document.getElementById("rotate-value") as HTMLTextAreaElement | null;
+    expect(valueTextarea).not.toBeNull();
+    // Pressing into the field must not dismiss anything or drop the target secret.
+    await act(async () => {
+      valueTextarea!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      valueTextarea!.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0 }));
+      // Radix dismisses outside layers on the click that follows the pointerdown.
+      valueTextarea!.dispatchEvent(new MouseEvent("click", { bubbles: true, button: 0 }));
+    });
+    for (let i = 0; i < 5; i += 1) await flushReact();
+
+    const liveTextarea = document.getElementById("rotate-value") as HTMLTextAreaElement | null;
+    expect(liveTextarea).not.toBeNull();
+    setTextareaValue(liveTextarea!, "rotated-openai-key");
+    await flushReact();
+
+    const dialog = liveTextarea!.closest("[role='dialog']") as HTMLElement;
+    const submitButton = Array.from(dialog.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "Update value",
+    ) as HTMLButtonElement | undefined;
+    expect(submitButton?.disabled).toBe(false);
+    await act(async () => {
+      submitButton?.click();
+    });
+    await flushReact();
+
+    expect(document.body.textContent).not.toContain("Select a secret first");
+    expect(mockSecretsApi.rotate).toHaveBeenCalledWith("secret-openai", {
+      value: "rotated-openai-key",
+      providerConfigId: "vault-local",
+    });
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("opens the reference update dialog from the row actions menu for read-only external references", async () => {
+    const referenceSecret = makeCompanySecret({
+      id: "secret-gcp",
+      key: "gcp_token",
+      name: "GCP_TOKEN",
+      provider: "gcp_secret_manager",
+      managedMode: "external_reference",
+      externalRef: "projects/demo/secrets/gcp-token",
+    });
+    mockSecretsApi.list.mockResolvedValue([referenceSecret]);
+    mockSecretsApi.usage.mockResolvedValue({ secretId: "secret-gcp", bindings: [] });
+    mockSecretsApi.accessEvents.mockResolvedValue([]);
+
+    const root = createRoot(container);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter initialEntries={["/company/settings/secrets"]}>
+          <QueryClientProvider client={queryClient}>
+            <Secrets />
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flushReact();
+    await flushReact();
+
+    await openRowActionAndSelect("GCP_TOKEN", "Update reference");
+
+    expect(document.body.textContent).toContain("Update external reference");
+    const refInput = document.getElementById("rotate-ref") as HTMLInputElement | null;
+    expect(refInput).not.toBeNull();
+    expect(refInput!.placeholder).toBe("projects/demo/secrets/gcp-token");
+    expect(document.getElementById("rotate-value")).toBeNull();
+    expect(document.body.textContent).not.toContain("Write new value");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
   it("merges company secrets and each-user definitions into the Secrets list", async () => {
     mockSecretsApi.list.mockResolvedValue([makeCompanySecret()]);
     mockSecretsApi.listUserSecretDefinitions.mockResolvedValue([makeUserSecretDefinition()]);
