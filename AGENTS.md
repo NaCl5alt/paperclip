@@ -212,3 +212,9 @@ A change is done when all are true:
 ## Design system
 
 `DESIGN.md` at the repo root is the source of truth for UI design decisions. The token-only rule applies to all `ui/` changes: every color, spacing, radius, type, shadow, and motion value in `ui/src/components/**` and `ui/src/pages/**` comes from the token layer in `ui/src/index.css` — no hex, raw px, arbitrary Tailwind bracket values, or raw `font-size`/`fontSize` declarations in components, outside the documented allowlist in `ui/src/index.css`. Run `pnpm check:token-gates` (`scripts/check-token-gates.mjs`) before committing UI changes — it fails on any violation not covered by that allowlist.
+
+## 12. Fork-Local Rules (NaCl5alt/paperclip)
+
+- Review perspectives, the implement-then-review loop and the secret-handling rules for this fork are in `doc/FORK-AGENT-REVIEW.md`. Read it before reviewing or handing off a change.
+- Never write secret values (tokens, API keys, `.env` contents, agent API keys) into code, docs, comments, issue comments, logs or evidence files. CI runs gitleaks (`.github/workflows/gitleaks.yml`); a finding blocks the change.
+- Agents do not push and do not open PRs. Hand off a local commit; the human pushes after reviewing it.

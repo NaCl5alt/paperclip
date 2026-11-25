@@ -1,0 +1,12 @@
+title = "paperclip fork gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Known non-secret files"
+paths = [
+  '''(^|/)\.env\.example$''',
+  '''(^|/)docker/\.env\.aws\.example$''',
+  '''(^|/)pnpm-lock\.yaml$''',
+]

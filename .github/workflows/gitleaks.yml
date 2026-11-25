@@ -1,0 +1,102 @@
+name: Secret scan (gitleaks)
+
+# Fork-local. Scans only the commits a PR/push adds, so old history does not fail every run.
+# Full-history scan: run this workflow manually (workflow_dispatch).
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+      - 'deploy/**'
+      - 'chore/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks (pinned, checksum-verified)
+        env:
+          # 出典: gitleaks v8.30.1 の公式 gitleaks_8.30.1_checksums.txt の gitleaks_8.30.1_linux_x64.tar.gz の行（linux_x64）
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          set -euo pipefail
+          url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL "$url" -o /tmp/gitleaks.tgz
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
+          /tmp/gitleaks version
+
+      - name: Scan
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          zero="0000000000000000000000000000000000000000"
+          has_commit() { [ -n "$1" ] && [ "$1" != "$zero" ] && git cat-file -e "$1^{commit}" 2>/dev/null; }
+          if [ "$EVENT" = "pull_request" ]; then
+            if ! has_commit "$BASE_SHA" || ! has_commit "$HEAD_SHA"; then
+              echo "::error::PR base/head commit not found in checkout; refusing to scan an empty range."
+              exit 1
+            fi
+            range="${BASE_SHA}..${HEAD_SHA}"
+          elif [ "$EVENT" = "push" ]; then
+            if ! has_commit "$AFTER_SHA"; then
+              echo "::error::pushed commit not found in checkout; refusing to scan an empty range."
+              exit 1
+            fi
+            if has_commit "$BEFORE_SHA"; then
+              range="${BEFORE_SHA}..${AFTER_SHA}"
+            else
+              # New branch (before = zero) or force-push whose old tip is gone:
+              # before..after would be an invalid range that gitleaks scans as 0 commits and passes.
+              if [ "$BEFORE_SHA" != "$zero" ]; then
+                echo "::warning::push 'before' commit not in repo (force-push?); scanning the last 20 commits instead."
+              fi
+              range="-n 20 ${AFTER_SHA}"
+            fi
+          else
+            range=""
+          fi
+          # Commits that the range should cover (merges excluded: gitleaks does not scan merge diffs).
+          if [ -n "$range" ]; then
+            # shellcheck disable=SC2086
+            expected=$(git rev-list --count --no-merges $range)
+          else
+            expected=$(git rev-list --count --no-merges --all)
+          fi
+          log=$(mktemp)
+          # --redact: never print secret values into the CI log.
+          if [ -n "$range" ]; then
+            /tmp/gitleaks git --config .gitleaks.toml --redact --no-banner --no-color --log-opts="$range" . 2>&1 | tee "$log"
+          else
+            /tmp/gitleaks git --config .gitleaks.toml --redact --no-banner --no-color . 2>&1 | tee "$log"
+          fi
+          # Fail closed: gitleaks logs git errors as ERR but still exits 0 with "0 commits scanned".
+          if grep -q ' ERR ' "$log"; then
+            echo "::error::gitleaks reported an error (see ERR lines above); failing instead of passing on a partial scan."
+            exit 1
+          fi
+          scanned=$(sed -n 's/.* \([0-9][0-9]*\) commits scanned.*/\1/p' "$log" | tail -n 1)
+          if [ -z "$scanned" ]; then
+            echo "::error::could not read the scanned-commit count from gitleaks output."
+            exit 1
+          fi
+          if [ "$expected" -gt 0 ] && [ "$scanned" -eq 0 ]; then
+            echo "::error::expected ${expected} commit(s) in range but gitleaks scanned 0."
+            exit 1
+          fi
