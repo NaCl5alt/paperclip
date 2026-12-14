@@ -407,6 +407,58 @@ export function isClaudeImageProcessingError(parsed: Record<string, unknown>): b
   );
 }
 
+// VANA-6532 (re-do of VANA-3260 on current prod): `proc.stdout` is the FULL
+// stream-json transcript — echoed prompt (`user`), model prose (`assistant`) and
+// the harness command registry (`system/init`, which lists `usage-credits`). The
+// broad transient classifier scanning all of it misclassifies deterministic
+// failures (e.g. an AUP "safeguards flagged this message" rejection) as
+// transient_upstream. Only lines that carry failure signal are kept:
+//   - `rate_limit_event` with status=rejected (authoritative quota rejection),
+//   - `result` failure fields (subtype / error result / errors),
+//   - `assistant` events that are synthetic API-error messages,
+//   - non-JSON lines (CLI died before stream-json: "API Error: 429 ...").
+// Unknown event types are kept so a new upstream error event is not silently lost.
+export function extractClaudeStdoutFailureLines(stdout: string | null | undefined): string {
+  const raw = stdout ?? "";
+  if (!raw) return "";
+  const kept: string[] = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const event = parseJson(line);
+    if (!event) {
+      kept.push(line);
+      continue;
+    }
+    const type = asString(event.type, "");
+    if (type === "user") continue;
+    if (type === "system" && asString(event.subtype, "") === "init") continue;
+    if (type === "assistant") {
+      if (event.isApiErrorMessage === true || (typeof event.error === "string" && event.error)) {
+        kept.push(line);
+      }
+      continue;
+    }
+    if (type === "rate_limit_event") {
+      if (asString(parseObject(event.rate_limit_info).status, "") === "rejected") {
+        // The raw event never spells "rate limit" (it is `rate_limit_info`), so state it.
+        kept.push(`rate limit rejected ${line}`);
+      }
+      continue;
+    }
+    if (type === "result") {
+      const parts = [asString(event.subtype, "")];
+      if (event.is_error === true) parts.push(asString(event.result, ""));
+      parts.push(...extractClaudeErrorMessages(event));
+      const detail = parts.filter(Boolean).join(" ");
+      if (detail) kept.push(detail);
+      continue;
+    }
+    kept.push(line);
+  }
+  return kept.join("\n");
+}
+
 function buildClaudeTransientHaystack(
   input: {
     parsed?: Record<string, unknown> | null;
@@ -423,9 +475,15 @@ function buildClaudeTransientHaystack(
   // must not match on transcript content pass `includeStreamTranscript: false` so
   // only the failure surface (errorMessage + parsed.result + parsed errors + the
   // short stderr diagnostic stream) is scanned.
-  opts: { includeStreamTranscript?: boolean } = {},
+  opts: { stdout?: "full" | "failure-lines" | "none" } = {},
 ): string {
-  const includeStreamTranscript = opts.includeStreamTranscript ?? true;
+  const stdoutMode = opts.stdout ?? "full";
+  const stdoutText =
+    stdoutMode === "none"
+      ? ""
+      : stdoutMode === "failure-lines"
+        ? extractClaudeStdoutFailureLines(input.stdout)
+        : input.stdout ?? "";
   const parsed = input.parsed ?? null;
   const resultText = parsed ? asString(parsed.result, "") : "";
   const parsedErrors = parsed ? extractClaudeErrorMessages(parsed) : [];
@@ -433,7 +491,7 @@ function buildClaudeTransientHaystack(
     input.errorMessage ?? "",
     resultText,
     ...parsedErrors,
-    ...(includeStreamTranscript ? [input.stdout ?? ""] : []),
+    stdoutText,
     input.stderr ?? "",
   ]
     .join("\n")
@@ -618,7 +676,7 @@ export function extractClaudeRetryNotBefore(
   // Structured reset (rate_limit_event) beats the free-text wording (VANA-2670).
   const structured = extractClaudeRateLimitReset({ stdout: input.stdout });
   if (structured) return structured;
-  const haystack = buildClaudeTransientHaystack(input);
+  const haystack = buildClaudeTransientHaystack(input, { stdout: "failure-lines" });
   const match = haystack.match(CLAUDE_EXTRA_USAGE_RESET_RE);
   if (!match) return null;
   return parseClaudeResetClockTime(match[1] ?? "", now, match[2]);
@@ -642,7 +700,7 @@ export function isClaudeTransientUpstreamError(input: {
   });
   if (loginMeta.requiresLogin) return false;
 
-  const haystack = buildClaudeTransientHaystack(input);
+  const haystack = buildClaudeTransientHaystack(input, { stdout: "failure-lines" });
   if (!haystack) return false;
   // Intentionally no `isClaudeProviderQuotaError` guard here: the two predicates
   // overlap by design (session/spend limit text matches both). Callers must
@@ -692,7 +750,7 @@ export function isClaudeAccountQuotaExhausted(input: {
   // flagged every non-quota transient failure (measured 197/197 false positive on
   // DNS/connection errors). The genuine reset-less quota error always surfaces in
   // errorMessage / parsed.result / stderr, so excluding stdout loses no real signal.
-  const haystack = buildClaudeTransientHaystack(input, { includeStreamTranscript: false });
+  const haystack = buildClaudeTransientHaystack(input, { stdout: "none" });
   if (!haystack) return false;
   return CLAUDE_ACCOUNT_QUOTA_EXHAUSTED_RE.test(haystack);
 }

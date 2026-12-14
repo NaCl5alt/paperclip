@@ -919,3 +919,77 @@ describe("extractClaudeRateLimitReset", () => {
     expect(extractClaudeRateLimitReset({})).toBeNull();
   });
 });
+
+describe("isClaudeTransientUpstreamError stdout scoping (VANA-6532)", () => {
+  const initEvent = {
+    type: "system",
+    subtype: "init",
+    slash_commands: ["usage-credits", "extra-usage", "compact"],
+  };
+  const userEvent = {
+    type: "user",
+    message: { role: "user", content: "governance: spend limit, rate limit, overloaded, 429" },
+  };
+  const assistantProse = {
+    type: "assistant",
+    message: { role: "assistant", content: [{ type: "text", text: "the API was overloaded and returned 429" }] },
+  };
+
+  it("does not classify an AUP safeguards refusal whose transcript mentions quota wording", () => {
+    const text =
+      "API Error: Opus 5.5's safeguards flagged this message. Try rephrasing the request in a new session or change your model.";
+    const result = { type: "result", subtype: "success", is_error: true, result: text };
+    expect(
+      isClaudeTransientUpstreamError({
+        parsed: result,
+        stdout: streamLines([initEvent, userEvent, assistantProse, result]),
+        errorMessage: text,
+      }),
+    ).toBe(false);
+  });
+
+  it("does not classify when only the command registry matches", () => {
+    expect(
+      isClaudeTransientUpstreamError({
+        parsed: { type: "result", is_error: true, result: "Something deterministic failed" },
+        stdout: streamLines([initEvent]),
+        errorMessage: "Something deterministic failed",
+      }),
+    ).toBe(false);
+  });
+
+  it("still classifies a genuine 5-hour limit carried by a rejected rate_limit_event", () => {
+    const rejected = {
+      type: "rate_limit_event",
+      rate_limit_info: { status: "rejected", resetsAt: 1900000000, rateLimitType: "five_hour" },
+    };
+    expect(
+      isClaudeTransientUpstreamError({
+        parsed: { type: "result", is_error: true, result: "You've hit your 5-hour limit" },
+        stdout: streamLines([initEvent, userEvent, rejected]),
+        errorMessage: "You've hit your 5-hour limit",
+      }),
+    ).toBe(true);
+  });
+
+  it("still classifies a 429 rate_limit_error carried by the result envelope on stdout", () => {
+    const result = {
+      type: "result",
+      subtype: "success",
+      is_error: true,
+      result: 'API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}',
+    };
+    expect(isClaudeTransientUpstreamError({ stdout: streamLines([initEvent, userEvent, result]) })).toBe(true);
+  });
+
+  it("does not classify an allowed rate_limit_event", () => {
+    const allowed = { type: "rate_limit_event", rate_limit_info: { status: "allowed" } };
+    expect(
+      isClaudeTransientUpstreamError({ stdout: streamLines([initEvent, allowed]), errorMessage: "boom" }),
+    ).toBe(false);
+  });
+
+  it("keeps plain non-JSON CLI diagnostics", () => {
+    expect(isClaudeTransientUpstreamError({ stdout: "API Error: 529 overloaded_error" })).toBe(true);
+  });
+});
