@@ -1010,7 +1010,7 @@ describe("provider quota stdout scoping (VANA-6532 review B1)", () => {
     expect(isClaudeTransientUpstreamError(input)).toBe(false);
   });
 
-  it("still flags provider quota from a rejected rate_limit_event / result on stdout", () => {
+  it("still flags provider quota from a result envelope on stdout", () => {
     const result = { type: "result", is_error: true, result: "Claude usage limit reached" };
     expect(isClaudeProviderQuotaError({ stdout: streamLines([result]) })).toBe(true);
   });
