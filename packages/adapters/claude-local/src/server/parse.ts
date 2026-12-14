@@ -431,7 +431,7 @@ export function extractClaudeStdoutFailureLines(stdout: string | null | undefine
       continue;
     }
     const type = asString(event.type, "");
-    if (type === "user") continue;
+    if (type === "user" || type === "stream_event") continue;
     if (type === "system" && asString(event.subtype, "") === "init") continue;
     if (type === "assistant") {
       if (event.isApiErrorMessage === true || (typeof event.error === "string" && event.error)) {
@@ -440,7 +440,9 @@ export function extractClaudeStdoutFailureLines(stdout: string | null | undefine
       continue;
     }
     if (type === "rate_limit_event") {
-      if (asString(parseObject(event.rate_limit_info).status, "") === "rejected") {
+      const info = parseObject(event.rate_limit_info);
+      // A rejected window that is being served via overage did not fail the run.
+      if (asString(info.status, "") === "rejected" && info.isUsingOverage !== true) {
         // The raw event never spells "rate limit" (it is `rate_limit_info`), so state it.
         kept.push(`rate limit rejected ${line}`);
       }
@@ -466,24 +468,16 @@ function buildClaudeTransientHaystack(
     stderr?: string | null;
     errorMessage?: string | null;
   },
-  // VANA-3253: `stdout` is the FULL stream-json run transcript — every assistant
-  // turn, tool output, and the harness command registry (which literally lists
-  // slash commands like `usage-credits` / `extra-usage`). Scanning it is fine for
-  // the broad transient-upstream classifier, but the account-quota refinement uses
-  // narrower, more common wording ("spend limit", "credit balance is too low") that
-  // routinely appears in an agent's own prose or the command list. Callers that
-  // must not match on transcript content pass `includeStreamTranscript: false` so
-  // only the failure surface (errorMessage + parsed.result + parsed errors + the
-  // short stderr diagnostic stream) is scanned.
-  opts: { stdout?: "full" | "failure-lines" | "none" } = {},
+  // `stdout` is the FULL stream-json run transcript (echoed prompt, model prose,
+  // harness command registry). Callers choose how much of it to read:
+  //   - "failure-lines": only failure-bearing lines (see extractClaudeStdoutFailureLines)
+  //   - "none": errorMessage / parsed / stderr only (VANA-3253 account-quota refinement)
+  // There is deliberately no "full" mode (VANA-6532).
+  opts: { stdout: "failure-lines" | "none" },
 ): string {
-  const stdoutMode = opts.stdout ?? "full";
+  const stdoutMode = opts.stdout;
   const stdoutText =
-    stdoutMode === "none"
-      ? ""
-      : stdoutMode === "failure-lines"
-        ? extractClaudeStdoutFailureLines(input.stdout)
-        : input.stdout ?? "";
+    stdoutMode === "none" ? "" : extractClaudeStdoutFailureLines(input.stdout);
   const parsed = input.parsed ?? null;
   const resultText = parsed ? asString(parsed.result, "") : "";
   const parsedErrors = parsed ? extractClaudeErrorMessages(parsed) : [];
@@ -728,7 +722,7 @@ export function isClaudeProviderQuotaError(input: {
   });
   if (loginMeta.requiresLogin) return false;
 
-  const haystack = buildClaudeTransientHaystack(input);
+  const haystack = buildClaudeTransientHaystack(input, { stdout: "failure-lines" });
   if (!haystack) return false;
   return CLAUDE_PROVIDER_QUOTA_RE.test(haystack);
 }

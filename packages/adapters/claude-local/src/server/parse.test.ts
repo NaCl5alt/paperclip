@@ -993,3 +993,31 @@ describe("isClaudeTransientUpstreamError stdout scoping (VANA-6532)", () => {
     expect(isClaudeTransientUpstreamError({ stdout: "API Error: 529 overloaded_error" })).toBe(true);
   });
 });
+
+describe("provider quota stdout scoping (VANA-6532 review B1)", () => {
+  it("does not flag provider quota from an echoed prompt on an AUP refusal", () => {
+    const text = "API Error: Opus 5.5's safeguards flagged this message.";
+    const result = { type: "result", subtype: "success", is_error: true, result: text };
+    const input = {
+      parsed: result,
+      errorMessage: text,
+      stdout: streamLines([
+        { type: "user", message: { role: "user", content: "if usage limit reached, hand off; 5-hour limit reached" } },
+        result,
+      ]),
+    };
+    expect(isClaudeProviderQuotaError(input)).toBe(false);
+    expect(isClaudeTransientUpstreamError(input)).toBe(false);
+  });
+
+  it("still flags provider quota from a rejected rate_limit_event / result on stdout", () => {
+    const result = { type: "result", is_error: true, result: "Claude usage limit reached" };
+    expect(isClaudeProviderQuotaError({ stdout: streamLines([result]) })).toBe(true);
+  });
+
+  it("ignores a rejected event served via overage and stream_event deltas", () => {
+    const overage = { type: "rate_limit_event", rate_limit_info: { status: "rejected", isUsingOverage: true } };
+    const delta = { type: "stream_event", event: { delta: { text: "overloaded 429" } } };
+    expect(isClaudeTransientUpstreamError({ stdout: streamLines([overage, delta]), errorMessage: "boom" })).toBe(false);
+  });
+});
