@@ -3546,6 +3546,39 @@ function formatDuration(ms: number | null) {
       );
   }
 
+  // Issues that already wait on `issueId`, directly or through other `blocks` relations.
+  // Blocking `issueId` on any of them would close a cycle, which issuesSvc.update rejects.
+  async function issueIdsWaitingOnIssue(companyId: string, issueId: string) {
+    const rows = await db
+      .select({ blockerIssueId: issueRelations.issueId, blockedIssueId: issueRelations.relatedIssueId })
+      .from(issueRelations)
+      .where(and(eq(issueRelations.companyId, companyId), eq(issueRelations.type, "blocks")));
+    const adjacency = new Map<string, string[]>();
+    for (const row of rows) {
+      const list = adjacency.get(row.blockerIssueId) ?? [];
+      list.push(row.blockedIssueId);
+      adjacency.set(row.blockerIssueId, list);
+    }
+    const waiting = new Set<string>();
+    const queue = [...(adjacency.get(issueId) ?? [])];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (current === issueId || waiting.has(current)) continue;
+      waiting.add(current);
+      queue.push(...(adjacency.get(current) ?? []));
+    }
+    return waiting;
+  }
+
+  async function childrenNotWaitingOnIssue<T extends { id: string }>(
+    issue: typeof issues.$inferSelect,
+    children: T[],
+  ) {
+    if (children.length === 0) return children;
+    const waiting = await issueIdsWaitingOnIssue(issue.companyId, issue.id);
+    return children.filter((child) => !waiting.has(child.id));
+  }
+
   async function healthyOpenChildIssues(issue: typeof issues.$inferSelect) {
     const childCandidates = await db
       .select()
@@ -3569,10 +3602,11 @@ function formatDuration(ms: number | null) {
   }
 
   async function resolveContinuationWaitingOnReview(issue: typeof issues.$inferSelect) {
-    const [existingBlockers, openChildren] = await Promise.all([
+    const [existingBlockers, allOpenChildren] = await Promise.all([
       existingUnresolvedBlockerIssues(issue.companyId, issue.id),
       openChildIssues(issue),
     ]);
+    const openChildren = await childrenNotWaitingOnIssue(issue, allOpenChildren);
     const blockedByIssueIds = [...new Set([...existingBlockers.map((row) => row.id), ...openChildren.map((row) => row.id)])];
     if (blockedByIssueIds.length === 0) return null;
 
@@ -3977,104 +4011,116 @@ function formatDuration(ms: number | null) {
 
     const result = { requeued: 0, escalated: 0, resolved: 0, skipped: 0, issueIds: [] as string[] };
     for (const { action, issue } of rows) {
-      const wakePolicy = parseObject(action.wakePolicy);
-      const wakePolicyType = readNonEmptyString(wakePolicy.type);
-      if (
-        wakePolicyType !== "bounded_recovery_owner" &&
-        wakePolicyType !== "bounded_owner_disposition_repair" &&
-        action.ownerType !== "board"
-      ) {
-        continue;
-      }
-
-      if (issue.status === "done" || issue.status === "cancelled") {
-        const resolved = await recoveryActionsSvc.resolveActiveForIssue({
-          companyId: action.companyId,
-          sourceIssueId: action.sourceIssueId,
-          actionId: action.id,
-          status: "resolved",
-          outcome: "restored",
-          resolutionNote: "source_terminal",
-        });
-        if (resolved) {
-          result.resolved += 1;
-          result.issueIds.push(issue.id);
-        }
-        continue;
-      }
-
-      const [sourceState, healthyChildren, hasNewSourcePath] = await Promise.all([
-        collectDispositionRepairSourceState(db, { issue }),
-        healthyOpenChildIssues(issue),
-        sourceHasNewPathOutsideRecoveryAction(action),
-      ]);
-      const durablePathRestored = action.ownerType !== "board" && sourceState.hasDurableWaitingPath;
-      if (durablePathRestored || healthyChildren.length > 0 || hasNewSourcePath) {
-        if (healthyChildren.length > 0 && !sourceState.hasDurableWaitingPath) {
-          const blockerIds = await existingUnresolvedBlockerIssueIds(issue.companyId, issue.id);
-          await issuesSvc.update(issue.id, {
-            status: "blocked",
-            blockedByIssueIds: [...new Set([
-              ...blockerIds,
-              ...healthyChildren.map((child) => child.id),
-            ])],
-          });
-        }
-        const resolved = await recoveryActionsSvc.resolveActiveForIssue({
-          companyId: action.companyId,
-          sourceIssueId: action.sourceIssueId,
-          actionId: action.id,
-          status: "resolved",
-          outcome: "restored",
-          resolutionNote: durablePathRestored
-            ? `durable_path_restored:${sourceState.durablePathReason ?? "unknown"}`
-            : healthyChildren.length > 0
-              ? "durable_path_restored:healthy_child"
-              : "new_source_execution_path",
-        });
-        if (resolved) {
-          result.resolved += 1;
-          result.issueIds.push(issue.id);
-        }
-        continue;
-      }
-
-      if (wakePolicyType === "bounded_owner_disposition_repair") {
-        if (await isAutomaticRecoverySuppressedByPauseHold(
-          db,
-          issue.companyId,
-          issue.id,
-          treeControlSvc,
-        )) {
-          result.skipped += 1;
+      // One bad recovery action must not abort the whole sweep (and every later recovery
+      // step in the same tick); record it and move on to the next action.
+      try {
+        const wakePolicy = parseObject(action.wakePolicy);
+        const wakePolicyType = readNonEmptyString(wakePolicy.type);
+        if (
+          wakePolicyType !== "bounded_recovery_owner" &&
+          wakePolicyType !== "bounded_owner_disposition_repair" &&
+          action.ownerType !== "board"
+        ) {
           continue;
         }
 
-        const latestRun = await latestRecoveryActionRun(action);
-        const persistedAttempt = Math.max(
-          action.attemptCount,
-          Math.max(0, Math.floor(asNumber(wakePolicy.attempt, action.attemptCount))),
-        );
-        const outcome = await reconcileDispositionRepair(issue, latestRun, {
-          historicalAttemptCount: persistedAttempt,
-        });
-        if (outcome === "queued") {
-          result.requeued += 1;
-          result.issueIds.push(issue.id);
-        } else if (outcome === "escalated") {
-          result.escalated += 1;
-          result.issueIds.push(issue.id);
-        } else {
-          result.skipped += 1;
+        if (issue.status === "done" || issue.status === "cancelled") {
+          const resolved = await recoveryActionsSvc.resolveActiveForIssue({
+            companyId: action.companyId,
+            sourceIssueId: action.sourceIssueId,
+            actionId: action.id,
+            status: "resolved",
+            outcome: "restored",
+            resolutionNote: "source_terminal",
+          });
+          if (resolved) {
+            result.resolved += 1;
+            result.issueIds.push(issue.id);
+          }
+          continue;
         }
-        continue;
+
+        const [sourceState, allHealthyChildren, hasNewSourcePath] = await Promise.all([
+          collectDispositionRepairSourceState(db, { issue }),
+          healthyOpenChildIssues(issue),
+          sourceHasNewPathOutsideRecoveryAction(action),
+        ]);
+        // A child that is only "waiting" on this source issue is not a path forward for it.
+        const healthyChildren = await childrenNotWaitingOnIssue(issue, allHealthyChildren);
+        const durablePathRestored = action.ownerType !== "board" && sourceState.hasDurableWaitingPath;
+        if (durablePathRestored || healthyChildren.length > 0 || hasNewSourcePath) {
+          if (healthyChildren.length > 0 && !sourceState.hasDurableWaitingPath) {
+            const blockerIds = await existingUnresolvedBlockerIssueIds(issue.companyId, issue.id);
+            await issuesSvc.update(issue.id, {
+              status: "blocked",
+              blockedByIssueIds: [...new Set([
+                ...blockerIds,
+                ...healthyChildren.map((child) => child.id),
+              ])],
+            });
+          }
+          const resolved = await recoveryActionsSvc.resolveActiveForIssue({
+            companyId: action.companyId,
+            sourceIssueId: action.sourceIssueId,
+            actionId: action.id,
+            status: "resolved",
+            outcome: "restored",
+            resolutionNote: durablePathRestored
+              ? `durable_path_restored:${sourceState.durablePathReason ?? "unknown"}`
+              : healthyChildren.length > 0
+                ? "durable_path_restored:healthy_child"
+                : "new_source_execution_path",
+          });
+          if (resolved) {
+            result.resolved += 1;
+            result.issueIds.push(issue.id);
+          }
+          continue;
+        }
+
+        if (wakePolicyType === "bounded_owner_disposition_repair") {
+          if (await isAutomaticRecoverySuppressedByPauseHold(
+            db,
+            issue.companyId,
+            issue.id,
+            treeControlSvc,
+          )) {
+            result.skipped += 1;
+            continue;
+          }
+
+          const latestRun = await latestRecoveryActionRun(action);
+          const persistedAttempt = Math.max(
+            action.attemptCount,
+            Math.max(0, Math.floor(asNumber(wakePolicy.attempt, action.attemptCount))),
+          );
+          const outcome = await reconcileDispositionRepair(issue, latestRun, {
+            historicalAttemptCount: persistedAttempt,
+          });
+          if (outcome === "queued") {
+            result.requeued += 1;
+            result.issueIds.push(issue.id);
+          } else if (outcome === "escalated") {
+            result.escalated += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            result.skipped += 1;
+          }
+          continue;
+        }
+
+        if (action.ownerType === "board") continue;
+
+        // Legacy takeover actions remain readable and resolvable, but recovery no
+        // longer schedules another agent-owned wake for them.
+        result.skipped += 1;
+      } catch (err) {
+        logger.error(
+          { err, recoveryActionId: action.id, issueId: issue.id, companyId: action.companyId },
+          "active recovery action reconciliation failed; continuing with the next action",
+        );
+        result.skipped += 1;
       }
-
-      if (action.ownerType === "board") continue;
-
-      // Legacy takeover actions remain readable and resolvable, but recovery no
-      // longer schedules another agent-owned wake for them.
-      result.skipped += 1;
     }
     return result;
   }

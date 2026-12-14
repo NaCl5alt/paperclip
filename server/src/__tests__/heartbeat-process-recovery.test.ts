@@ -5088,6 +5088,68 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(runs).toHaveLength(0);
   });
 
+  it("does not block a recovery source on a child that already waits on it and keeps sweeping", async () => {
+    const source = await seedAssignedTodoNoRunFixture();
+    const other = await seedAssignedTodoNoRunFixture();
+    const childId = randomUUID();
+    const sourceRow = await db.select().from(issues).where(eq(issues.id, source.issueId)).then((rows) => rows[0]!);
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, source.issueId));
+    await db.insert(issues).values({
+      id: childId,
+      companyId: source.companyId,
+      parentId: source.issueId,
+      title: "Child that waits on its parent",
+      status: "blocked",
+      priority: "medium",
+      assigneeAgentId: source.agentId,
+      assigneeUserId: null,
+      responsibleUserId: "responsible-user",
+      issueNumber: 2,
+      identifier: `${sourceRow.identifier!.split("-")[0]}-2`,
+    });
+    // The child is blocked by its own parent: it has a "blocker" durable path, so recovery
+    // used to treat it as a healthy child and try to block the parent on it (a cycle).
+    await db.insert(issueRelations).values({
+      companyId: source.companyId,
+      issueId: source.issueId,
+      relatedIssueId: childId,
+      type: "blocks",
+    });
+    const boardAction = (sourceIssueId: string, companyId: string) => ({
+      companyId,
+      sourceIssueId,
+      kind: "stranded_assigned_issue",
+      status: "active" as const,
+      ownerType: "board" as const,
+      cause: "stranded_assigned_issue",
+      fingerprint: `board:${sourceIssueId}`,
+      nextAction: "Inspect the stranded work.",
+      wakePolicy: { type: "board_escalation", reason: "test", preservesSourceAssignee: true },
+    });
+    const [cycleAction] = await db
+      .insert(issueRecoveryActions)
+      .values(boardAction(source.issueId, source.companyId))
+      .returning();
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, other.issueId));
+    const [otherAction] = await db
+      .insert(issueRecoveryActions)
+      .values(boardAction(other.issueId, other.companyId))
+      .returning();
+
+    await expect(heartbeatService(db).reconcileStrandedAssignedIssues()).resolves.toBeDefined();
+
+    expect(await sourceBlockerIssueIds(source.companyId, source.issueId)).not.toContain(childId);
+    const [cycleAfter, otherAfter] = await Promise.all([
+      db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, cycleAction!.id)).then((rows) => rows[0]!),
+      db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, otherAction!.id)).then((rows) => rows[0]!),
+    ]);
+    // A child that only waits on the source is not a path forward, so the board escalation stays open.
+    expect(cycleAfter.status).toBe("active");
+    expect(cycleAfter.resolutionNote).not.toBe("durable_path_restored:healthy_child");
+    // The rest of the sweep still ran.
+    expect(otherAfter).toMatchObject({ status: "resolved", resolutionNote: "source_terminal" });
+  });
+
   it("creates a board recovery action for budget-blocked assigned work and continues the sweep", async () => {
     const blocked = await seedAssignedTodoNoRunFixture();
     const unblocked = await seedAssignedTodoNoRunFixture();
